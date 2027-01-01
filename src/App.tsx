@@ -16,6 +16,7 @@ import {
   pitchContract,
   runBenchmarkSuite,
   togglePrebuiltActive,
+  unlockEverything,
   unlockTechNode,
 } from './game/simulation';
 import { hasSavedGame, loadGameState, saveGameState } from './game/storage';
@@ -31,7 +32,12 @@ import { TechTreeView } from './components/TechTreeView';
 import { EndGameModal, PauseModal } from './components/Modals';
 
 function getInitialScreen(): GameScreen {
-  if (typeof window !== 'undefined' && (window.location.search.includes('autostart=1') || window.location.search.includes('sandbox=1'))) {
+  if (
+    typeof window !== 'undefined' &&
+    (window.location.search.includes('autostart=1') ||
+      window.location.search.includes('sandbox=1') ||
+      window.location.search.includes('everything=1'))
+  ) {
     return 'playing';
   }
   return 'title';
@@ -44,6 +50,9 @@ export default function App() {
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'warn' | 'info' } | null>(null);
 
   const [state, setState] = useState<SaveState>(() => {
+    if (typeof window !== 'undefined' && window.location.search.includes('everything=1')) {
+      return createInitialSaveState({ everythingMode: true });
+    }
     if (typeof window !== 'undefined' && window.location.search.includes('sandbox=1')) {
       return createInitialSaveState({ sandboxMode: true });
     }
@@ -109,6 +118,17 @@ export default function App() {
     (document.activeElement as HTMLElement | null)?.blur?.();
   }, [persistState, showToast]);
 
+  const handleStartEverything = useCallback(() => {
+    soundEngine.launch();
+    const fresh = createInitialSaveState({ everythingMode: true });
+    setState(fresh);
+    persistState(fresh);
+    setActiveTab('lab');
+    setScreen('playing');
+    showToast('Everything Mode active — all 24 R&D techs, nodes & presets unlocked.', 'ok');
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  }, [persistState, showToast]);
+
   const handleToggleSandbox = useCallback(() => {
     soundEngine.click(660);
     setState((prev) => {
@@ -116,6 +136,7 @@ export default function App() {
       const next: SaveState = {
         ...prev,
         sandboxMode: nextSandbox,
+        everythingMode: nextSandbox ? prev.everythingMode : false,
         cashM: nextSandbox ? SANDBOX_CASH_M : Math.min(prev.cashM, 250),
         rdPoints: nextSandbox ? SANDBOX_RD_POINTS : Math.min(prev.rdPoints, 60),
       };
@@ -129,6 +150,16 @@ export default function App() {
       'info',
     );
   }, [persistState, showToast, state.sandboxMode]);
+
+  const handleUnlockEverything = useCallback(() => {
+    soundEngine.patch();
+    setState((prev) => {
+      const next = unlockEverything(prev);
+      persistState(next);
+      return next;
+    });
+    showToast('Unlocked everything — all 24 R&D techs, nodes, memory & presets ready.', 'ok');
+  }, [persistState, showToast]);
 
   const handleContinue = useCallback(() => {
     soundEngine.click(680);
@@ -381,6 +412,7 @@ export default function App() {
         hasSave={saveAvailable}
         onStartNew={handleStartNew}
         onStartSandbox={handleStartSandbox}
+        onStartEverything={handleStartEverything}
         onContinue={handleContinue}
       />
     );
@@ -477,6 +509,7 @@ export default function App() {
           <TechTreeView
             state={state}
             onUnlockTech={handleUnlockTech}
+            onUnlockEverything={handleUnlockEverything}
           />
         )}
       </main>
@@ -484,7 +517,9 @@ export default function App() {
       {screen === 'paused' && (
         <PauseModal
           sandboxMode={Boolean(state.sandboxMode)}
+          everythingMode={Boolean(state.everythingMode)}
           onToggleSandbox={handleToggleSandbox}
+          onUnlockEverything={handleUnlockEverything}
           onResume={() => {
             soundEngine.click(640);
             setScreen('playing');

@@ -4,6 +4,7 @@ interface TitleScreenProps {
   hasSave: boolean;
   onStartNew: () => void;
   onStartSandbox: () => void;
+  onStartEverything: () => void;
   onContinue: () => void;
 }
 
@@ -11,6 +12,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   hasSave,
   onStartNew,
   onStartSandbox,
+  onStartEverything,
   onContinue,
 }) => {
   return (
@@ -100,6 +102,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               Sandbox Mode
             </button>
 
+            <button
+              type="button"
+              data-start-everything="true"
+              onClick={onStartEverything}
+              className="rounded-md border border-[#A78BFA]/60 bg-[#211834]/90 px-6 py-3 text-sm font-semibold text-[#DDD6FE] transition-colors hover:border-[#A78BFA] hover:bg-[#2E2148] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A78BFA] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Everything Mode
+            </button>
+
             {hasSave && (
               <button
                 type="button"
@@ -114,7 +125,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
         {/* Single flat borderless control hint line */}
         <p className="font-mono-spec text-xs text-[#7E94AB]">
-          Enter Start · 1–5 Switch Lab Views · Space Advance Quarter · M Mute · Esc Pause
+          Enter Start · 1–6 Switch Lab Views · Space Advance Quarter · M Mute · Esc Pause
         </p>
       </main>
     </div>

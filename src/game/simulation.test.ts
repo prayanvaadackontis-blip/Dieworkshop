@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { INITIAL_CONTRACTS, INITIAL_DESIGNS } from './constants';
+import { INITIAL_CONTRACTS, INITIAL_DESIGNS, TECH_TREE } from './constants';
 import {
   advanceQuarter,
   createInitialSaveState,
@@ -11,6 +11,7 @@ import {
   normalizeFloorplan,
   patchSkuDriver,
   runBenchmarkSuite,
+  unlockEverything,
   unlockTechNode,
 } from './simulation';
 
@@ -252,4 +253,22 @@ test('sandbox mode maintains infinite cash across launches, patches, tech unlock
   state = advanceQuarter(state);
   assert.equal(state.cashM, initialCash);
   assert.equal(state.endOutcome, null);
+});
+
+test('everything mode unlocks all 24 tech nodes, all reference presets, and enables sandbox resources', () => {
+  const everything = createInitialSaveState({ everythingMode: true });
+  assert.equal(everything.sandboxMode, true);
+  assert.equal(everything.everythingMode, true);
+  assert.equal(everything.unlockedTechIds.length, TECH_TREE.length);
+  assert.equal(everything.launchedSkus.length, INITIAL_DESIGNS.length);
+  assert.equal(everything.reputation, 100);
+  assert.equal(everything.activeDraft.processNodeId, '3nm');
+  assert.equal(everything.activeDraft.memoryType, 'HBM2E');
+  assert.equal(everything.activeDraft.upscalingTier, 'neural_ai');
+
+  const upgraded = unlockEverything(createInitialSaveState());
+  assert.equal(upgraded.everythingMode, true);
+  assert.equal(upgraded.sandboxMode, true);
+  assert.equal(upgraded.unlockedTechIds.length, TECH_TREE.length);
+  assert.equal(upgraded.launchedSkus.length, INITIAL_DESIGNS.length);
 });

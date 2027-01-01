@@ -373,6 +373,7 @@ export interface CommunityPost {
 export interface SaveState {
   version: number;
   sandboxMode?: boolean;
+  everythingMode?: boolean;
   companyName: string;
   year: number;
   quarter: number;

@@ -3,7 +3,9 @@ import { SaveState } from '../game/types';
 
 interface PauseModalProps {
   sandboxMode: boolean;
+  everythingMode: boolean;
   onToggleSandbox: () => void;
+  onUnlockEverything: () => void;
   onResume: () => void;
   onSave: () => void;
   onLoad: () => void;
@@ -14,7 +16,9 @@ interface PauseModalProps {
 
 export const PauseModal: React.FC<PauseModalProps> = ({
   sandboxMode,
+  everythingMode,
   onToggleSandbox,
+  onUnlockEverything,
   onResume,
   onSave,
   onLoad,
@@ -54,6 +58,20 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           }`}
         >
           {sandboxMode ? 'Sandbox Mode On (Infinite Cash)' : 'Enable Sandbox Mode (Infinite Cash)'}
+        </button>
+        <button
+          type="button"
+          disabled={everythingMode}
+          onClick={onUnlockEverything}
+          className={`w-full rounded border px-4 py-2 text-xs font-semibold transition-colors ${
+            everythingMode
+              ? 'border-[#A78BFA]/55 bg-[#A78BFA]/15 text-[#DDD6FE] cursor-default'
+              : 'border-[#324457] bg-[#161F29] text-[#E6ECF2] hover:border-[#A78BFA]/65 hover:text-[#DDD6FE] cursor-pointer'
+          }`}
+        >
+          {everythingMode
+            ? 'Everything Mode On (All Unlocked)'
+            : 'Unlock Everything (All Techs & Presets)'}
         </button>
         <div className="grid grid-cols-2 gap-2.5">
           <button

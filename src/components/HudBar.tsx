@@ -50,12 +50,17 @@ export const HudBar: React.FC<HudBarProps> = ({
             </span>
             <span aria-hidden="true" className="text-[#475569]">·</span>
             <span>{era.name}</span>
-            {state.sandboxMode && (
+            {state.everythingMode ? (
+              <>
+                <span aria-hidden="true" className="text-[#475569]">·</span>
+                <span className="font-semibold text-[#A78BFA]">Everything</span>
+              </>
+            ) : state.sandboxMode ? (
               <>
                 <span aria-hidden="true" className="text-[#475569]">·</span>
                 <span className="font-semibold text-[#38BDF8]">Sandbox</span>
               </>
-            )}
+            ) : null}
           </div>
         </div>
 

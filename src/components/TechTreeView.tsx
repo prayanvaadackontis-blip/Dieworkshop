@@ -6,6 +6,7 @@ import { SaveState, TechNode, TechTrack } from '../game/types';
 interface TechTreeViewProps {
   state: SaveState;
   onUnlockTech: (techId: string) => void;
+  onUnlockEverything?: () => void;
 }
 
 const TRACK_ORDER: TechTrack[] = [
@@ -59,7 +60,11 @@ const TRACK_META: Record<
   },
 };
 
-export const TechTreeView: React.FC<TechTreeViewProps> = ({ state, onUnlockTech }) => {
+export const TechTreeView: React.FC<TechTreeViewProps> = ({
+  state,
+  onUnlockTech,
+  onUnlockEverything,
+}) => {
   const [selectedTrack, setSelectedTrack] = useState<'all' | TechTrack>('all');
   const unlocked = new Set(state.unlockedTechIds);
 
@@ -83,15 +88,26 @@ export const TechTreeView: React.FC<TechTreeViewProps> = ({ state, onUnlockTech 
               R&amp;D Technology Roadmap
             </h2>
           </div>
-          <div className="font-mono-spec text-xs text-[#9BB0C4]">
-            {state.unlockedTechIds.length} / {TECH_TREE.length} Unlocked · Available:{' '}
-            <span className="text-[#A78BFA]">{state.sandboxMode ? '∞ R&D' : `${state.rdPoints} R&D`}</span> ·{' '}
-            <span className={state.sandboxMode ? 'text-[#38BDF8]' : 'text-[#F1F5F9]'}>
-              {state.sandboxMode ? '∞' : `$${state.cashM.toFixed(1)}M`}
-            </span> · Net Risk:{' '}
-            <span className={netRiskDelta > 15 ? 'text-[#F87171]' : netRiskDelta < 0 ? 'text-[#34D399]' : 'text-[#F3C471]'}>
-              {netRiskDelta >= 0 ? `+${netRiskDelta}` : netRiskDelta}%
-            </span>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="font-mono-spec text-xs text-[#9BB0C4]">
+              {state.unlockedTechIds.length} / {TECH_TREE.length} Unlocked · Available:{' '}
+              <span className="text-[#A78BFA]">{state.sandboxMode ? '∞ R&D' : `${state.rdPoints} R&D`}</span> ·{' '}
+              <span className={state.sandboxMode ? 'text-[#38BDF8]' : 'text-[#F1F5F9]'}>
+                {state.sandboxMode ? '∞' : `$${state.cashM.toFixed(1)}M`}
+              </span> · Net Risk:{' '}
+              <span className={netRiskDelta > 15 ? 'text-[#F87171]' : netRiskDelta < 0 ? 'text-[#34D399]' : 'text-[#F3C471]'}>
+                {netRiskDelta >= 0 ? `+${netRiskDelta}` : netRiskDelta}%
+              </span>
+            </div>
+            {state.sandboxMode && onUnlockEverything && state.unlockedTechIds.length < TECH_TREE.length && (
+              <button
+                type="button"
+                onClick={onUnlockEverything}
+                className="rounded border border-[#A78BFA]/60 bg-[#A78BFA]/15 px-3 py-1 text-xs font-semibold text-[#DDD6FE] transition-colors hover:bg-[#A78BFA]/25 cursor-pointer"
+              >
+                Unlock All {TECH_TREE.length}
+              </button>
+            )}
           </div>
         </div>
 

@@ -1178,28 +1178,34 @@ export function evaluateContract(
 export const SANDBOX_CASH_M = 999999;
 export const SANDBOX_RD_POINTS = 9999;
 
-export function createInitialSaveState(options: { sandboxMode?: boolean } = {}): SaveState {
-  const isSandbox = Boolean(options.sandboxMode);
+export function createInitialSaveState(
+  options: { sandboxMode?: boolean; everythingMode?: boolean } = {},
+): SaveState {
+  const isEverything = Boolean(options.everythingMode);
+  const isSandbox = Boolean(options.sandboxMode || isEverything);
+  const unlockedTechIds = isEverything ? TECH_TREE.map((t) => t.id) : [];
   const mods: MarketModifiers = {
     dramPriceMultiplier: 1.0,
     waferPriceMultiplier: 1.0,
-    unlockedTechIds: [],
+    unlockedTechIds,
   };
   const starterIds = ['sku_starter_apu', 'sku_starter_thin', 'sku_starter_dgpu'];
-  const starterDesigns = starterIds
-    .map((id) => INITIAL_DESIGNS.find((d) => d.id === id))
-    .filter((d): d is ChipDesign => Boolean(d));
+  const starterDesigns = isEverything
+    ? INITIAL_DESIGNS
+    : starterIds
+        .map((id) => INITIAL_DESIGNS.find((d) => d.id === id))
+        .filter((d): d is ChipDesign => Boolean(d));
 
   const launchedSkus: LaunchedSku[] = starterDesigns.map((design, idx) => {
     const bench = runBenchmarkSuite(design, 2018, mods);
-    const units = idx === 0 ? 420 : idx === 1 ? 280 : 190;
+    const units = isEverything ? 420 + (idx % 4) * 90 : idx === 0 ? 420 : idx === 1 ? 280 : 190;
     return {
       skuId: design.id,
       design: { ...design },
       launchedYear: 2018,
       launchedQuarter: 1,
-      driverPatchesReleased: idx === 0 ? 1 : 0,
-      shaderCacheOptimized: false,
+      driverPatchesReleased: idx === 0 || isEverything ? 1 : 0,
+      shaderCacheOptimized: isEverything,
       unitsSoldTotal: units,
       lastQuarterUnits: units,
       lastQuarterRevenueM: Number(((units * design.msrpUsd) / 1000).toFixed(1)),
@@ -1208,6 +1214,8 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
       reviewHeadline: bench.reviewerHeadline,
       active: true,
       contractIdsWon: [],
+      tapeOutStatus: 'clean',
+      respinCostM: 0,
     };
   });
 
@@ -1217,9 +1225,13 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
     id: 'post_boot',
     source: 'TechPress',
     author: 'SiliconBench Weekly',
-    headline: 'Kestrel 440G Dual-Channel APU Shows Promise',
-    body: 'DieWorks enters the market with competent 14nm silicon. Enthusiasts warn not to choke the Vesper 15U with single-channel RAM.',
-    sentiment: 'mixed',
+    headline: isEverything
+      ? 'Everything Mode Activated — All 24 R&D Technologies Online'
+      : 'Kestrel 440G Dual-Channel APU Shows Promise',
+    body: isEverything
+      ? 'All 6 R&D tracks, 3nm GAA/High-NA lithography, HBM2E interposers, neural upscaling, and every reference CPU/GPU preset are ready to customize.'
+      : 'DieWorks enters the market with competent 14nm silicon. Enthusiasts warn not to choke the Vesper 15U with single-channel RAM.',
+    sentiment: isEverything ? 'positive' : 'mixed',
     year: 2018,
     quarter: 1,
   };
@@ -1227,23 +1239,31 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
   return {
     version: 1,
     sandboxMode: isSandbox,
+    everythingMode: isEverything,
     companyName: 'DieWorks Labs',
     year: 2018,
     quarter: 1,
     cashM: isSandbox ? SANDBOX_CASH_M : 145,
     rdPoints: isSandbox ? SANDBOX_RD_POINTS : 26,
-    reputation: 58,
+    reputation: isEverything ? 100 : 58,
     dramPriceMultiplier: 1.0,
     waferPriceMultiplier: 1.0,
     demandBoostSegment: null,
     demandBoostQuarters: 0,
-    unlockedTechIds: [],
+    unlockedTechIds,
     activeDraft: {
       ...starterApu,
       id: 'draft_new',
-      name: 'Kestrel 560G',
-      seriesName: 'Kestrel',
-      skuNumber: '560G',
+      name: isEverything ? 'Apex 9900X' : 'Kestrel 560G',
+      seriesName: isEverything ? 'Apex' : 'Kestrel',
+      skuNumber: isEverything ? '9900X' : '560G',
+      processNodeId: isEverything ? '3nm' : starterApu.processNodeId,
+      memoryType: isEverything ? 'HBM2E' : starterApu.memoryType,
+      memoryMtps: isEverything ? MEMORY_SPECS.HBM2E.defaultMtps : starterApu.memoryMtps,
+      channelMode: isEverything ? 'on_package_hbm' : starterApu.channelMode,
+      upscalingTier: isEverything ? 'neural_ai' : starterApu.upscalingTier,
+      mediaEngine: isEverything ? 'creator_dual_av1' : starterApu.mediaEngine,
+      driverMaturity: isEverything ? 0.95 : starterApu.driverMaturity,
     },
     launchedSkus,
     prebuiltSystems: [],
@@ -1254,9 +1274,11 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
         id: 'news_init',
         year: 2018,
         quarter: 1,
-        title: 'Foundry Allocation Open for 2018',
-        body: '14nm FinFET wafers remain steady while DDR4 dual-channel kits offer the best FPS-per-dollar for integrated graphics.',
-        impactLabel: 'Baseline Market',
+        title: isEverything ? 'Full Silicon Lab Unlocked' : 'Foundry Allocation Open for 2018',
+        body: isEverything
+          ? 'Every process node, memory standard, packaging bridge, upscaler, and R&D breakthrough is unlocked with infinite resources.'
+          : '14nm FinFET wafers remain steady while DDR4 dual-channel kits offer the best FPS-per-dollar for integrated graphics.',
+        impactLabel: isEverything ? 'Everything Mode' : 'Baseline Market',
       },
     ],
     communityFeed: [starterPost],
@@ -1269,6 +1291,63 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
       },
     ],
     endOutcome: null,
+  };
+}
+
+export function unlockEverything(state: SaveState): SaveState {
+  const allTechIds = TECH_TREE.map((t) => t.id);
+  const existingIds = new Set(state.launchedSkus.map((s) => s.skuId));
+  const mods: MarketModifiers = {
+    dramPriceMultiplier: state.dramPriceMultiplier,
+    waferPriceMultiplier: state.waferPriceMultiplier,
+    unlockedTechIds: allTechIds,
+  };
+  const missingSkus: LaunchedSku[] = INITIAL_DESIGNS.filter((d) => !existingIds.has(d.id)).map(
+    (design) => {
+      const bench = runBenchmarkSuite(design, state.year, mods);
+      return {
+        skuId: design.id,
+        design: { ...design },
+        launchedYear: state.year,
+        launchedQuarter: state.quarter,
+        driverPatchesReleased: 1,
+        shaderCacheOptimized: true,
+        unitsSoldTotal: 0,
+        lastQuarterUnits: 0,
+        lastQuarterRevenueM: 0,
+        lastQuarterProfitM: 0,
+        reviewScore: bench.overallRating,
+        reviewHeadline: bench.reviewerHeadline,
+        active: true,
+        contractIdsWon: [],
+        tapeOutStatus: 'clean',
+        respinCostM: 0,
+      };
+    },
+  );
+
+  return {
+    ...state,
+    sandboxMode: true,
+    everythingMode: true,
+    cashM: SANDBOX_CASH_M,
+    rdPoints: SANDBOX_RD_POINTS,
+    reputation: 100,
+    unlockedTechIds: allTechIds,
+    launchedSkus: [...state.launchedSkus, ...missingSkus],
+    communityFeed: [
+      {
+        id: `post_everything_${Date.now()}`,
+        source: 'OEM Memo' as const,
+        author: 'Lab Director',
+        headline: 'Everything Mode Enabled — Full Tech Tree & Fleet Unlocked',
+        body: 'All 24 R&D nodes, leading-edge process nodes, memory standards, and reference presets are now available.',
+        sentiment: 'positive' as const,
+        year: state.year,
+        quarter: state.quarter,
+      },
+      ...state.communityFeed,
+    ].slice(0, 14),
   };
 }
 
