@@ -1,0 +1,6 @@
+{
+  "name": "DieWorks",
+  "description": "PC hardware and silicon tycoon game where you engineer CPUs, APUs with deep integrated graphics trade-offs, and discrete GPUs across market eras.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
