@@ -1,6 +1,6 @@
 export type GameScreen = 'title' | 'playing' | 'paused' | 'gameover';
 
-export type WorkspaceTab = 'lab' | 'benchmark' | 'market' | 'lineup' | 'tech';
+export type WorkspaceTab = 'lab' | 'benchmark' | 'market' | 'lineup' | 'bundles' | 'tech';
 
 export type ProductSegment =
   | 'budget_office'
@@ -23,6 +23,20 @@ export type MediaEngineTier = 'basic_h264' | 'modern_hevc' | 'full_av1' | 'creat
 export type UpscalingTier = 'none' | 'spatial_basic' | 'temporal_fsr' | 'neural_ai';
 
 export type MarketingClaim = 'honest' | 'optimistic' | 'overhyped_8k';
+
+export type PackagingMode = 'monolithic' | 'chiplet_ccd' | 'interposer_25d';
+
+export type InterconnectTier = 'standard' | 'infinity_link' | 'silicon_bridge';
+
+export type BinningTier = 'budget' | 'mainstream' | 'golden';
+
+export type BoostCurveMode = 'efficiency' | 'balanced' | 'aggressive';
+
+export type BadgeStyle = 'hex' | 'prism' | 'wafer' | 'bolt';
+
+export type RigViewMode = 'die' | 'laptop_thin' | 'laptop_gaming' | 'desktop';
+
+export type SystemBundleForm = 'ultrabook' | 'gaming_laptop' | 'mini_pc' | 'creator_tower';
 
 export type WorkloadId = 'office' | 'esports' | 'open_world' | 'ai_compute';
 
@@ -87,16 +101,26 @@ export interface EraDefinition {
   summary: string;
 }
 
+export type TechTrack =
+  | 'lithography'
+  | 'packaging'
+  | 'cpu_arch'
+  | 'gpu_compute'
+  | 'memory_io'
+  | 'power_val';
+
 export interface TechNode {
   id: string;
   name: string;
-  track: 'process' | 'memory' | 'architecture' | 'software';
-  tier: 1 | 2 | 3;
+  track: TechTrack;
+  tier: 1 | 2 | 3 | 4;
   rdCost: number;
   cashCostM: number;
   summary: string;
   effectLabel: string;
-  requires?: string;
+  tradeoffNote: string;
+  requiresAll?: string[]; // cross-track + same-track hard prerequisites
+  riskDeltaPct?: number; // positive adds tape-out risk, negative reduces it
 }
 
 export interface DieFloorplanAllocation {
@@ -117,10 +141,27 @@ export interface ChipDesign {
 
   // Compute configuration
   cpuCores: number;
+  eCores?: number; // hybrid efficiency cores (0..16)
+  coreClusters?: number; // CCD / cluster slices (1..4) — each brings L3 slice
+  vCacheStacks?: number; // 0 = none, 1 = +64MB 3D V-Cache, 2 = +128MB dual-stack
   smtEnabled: boolean;
   igpuUnits: number; // EUs / CUs / SMs
   shaderClockBoostPct: number; // 70..120
   rtAiBlockLevel: number; // 0..3
+
+  // Chiplet, Packaging & Binning
+  packagingMode?: PackagingMode;
+  interconnectTier?: InterconnectTier;
+  ioDieNodeId?: string;
+  binningTier?: BinningTier;
+  waferLotId?: number;
+
+  // Custom Branding & Rebrand Trap
+  seriesName?: string;
+  skuNumber?: string;
+  socketName?: string;
+  badgeStyle?: BadgeStyle;
+  isBudgetRebrand?: boolean;
 
   // Shared memory & I/O
   channelMode: ChannelMode;
@@ -133,10 +174,11 @@ export interface ChipDesign {
   maxDisplayOutput: '1080p60' | '1440p120' | '4k60' | '4k144' | '8k60';
   vrrSupport: boolean;
 
-  // Power & Thermals
-  pl1Watts: number; // sustained TDP
-  pl2Watts: number; // boost PPT
+  // Power, Voltage & Thermals
+  tdpWatts: number; // single unified package TDP target (W)
   smartShiftBias: number; // -40 (favor CPU) to +60 (favor iGPU)
+  undervoltMv?: number; // -120..+60 mV
+  boostCurve?: BoostCurveMode;
   coolerTier: CoolerTier;
   ambientTempC: number;
 
@@ -148,11 +190,27 @@ export interface ChipDesign {
 
 export interface DerivedChipSpecs {
   dieAreaMm2: number;
+  minDieAreaMm2: number;
   cpuAreaMm2: number;
   igpuAreaMm2: number;
   cacheAreaMm2: number;
   ioAreaMm2: number;
+  baseL3CacheMb: number;
+  vCacheMb: number;
   l3CacheMb: number;
+  totalCores: number;
+  totalThreads: number;
+  crossDieLatencyNs: number;
+  interconnectBonusLabel: string;
+  chipletCount: number;
+  crashRiskPct: number;
+  tapeOutRiskPct: number;
+  tapeOutRiskNote: string;
+  gpuSagRisk: 'none' | 'mild' | 'severe';
+  thinLaptopFitOk: boolean;
+  thinLaptopWarning: string;
+  estimatedRigCostUsd: number;
+  estimatedPackageWatts: number;
   transistorBillions: number;
   yieldPct: number;
   diesPerWafer: number;
@@ -223,6 +281,8 @@ export interface BenchmarkSuiteResult {
   reviewerHeadline: string;
   reviewerQuote: string;
   honestyPenalty: number; // 0..35
+  obsolescencePenalty: number; // penalty from missing modern era software/arch targets
+  obsolescenceNotes: string[];
   forumMeme: string;
 }
 
@@ -241,6 +301,9 @@ export interface LaunchedSku {
   reviewHeadline: string;
   active: boolean;
   contractIdsWon: string[];
+  tapeOutStatus?: 'clean' | 'errata_patched' | 'respin_delayed';
+  respinCostM?: number;
+  errataNote?: string;
 }
 
 export interface OemContract {
@@ -323,6 +386,7 @@ export interface SaveState {
   unlockedTechIds: string[];
   activeDraft: ChipDesign;
   launchedSkus: LaunchedSku[];
+  prebuiltSystems?: PrebuiltSystem[];
   contracts: OemContract[];
   rivals: RivalChip[];
   newsFeed: NewsEvent[];
@@ -337,4 +401,24 @@ export interface SaveState {
     skusShipped: number;
     contractsWon: number;
   };
+}
+
+export interface PrebuiltSystem {
+  id: string;
+  name: string;
+  formFactor: SystemBundleForm;
+  cpuSkuId: string;
+  gpuSkuId?: string;
+  ramGb: number;
+  msrpUsd: number;
+  bomCostUsd: number;
+  totalWatts: number;
+  estOpenWorldFps: number;
+  estBatteryHours: number;
+  unitsSoldTotal: number;
+  lastQuarterUnits: number;
+  lastQuarterProfitM: number;
+  launchedYear: number;
+  launchedQuarter: number;
+  active: boolean;
 }

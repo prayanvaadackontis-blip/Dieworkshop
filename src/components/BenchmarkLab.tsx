@@ -77,7 +77,7 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
             <span className="block text-xs text-[#9BB0C4]">System Memory Channels</span>
             <div className="mt-1.5 flex gap-1">
               {(['single', 'dual', 'quad', 'on_package_hbm'] as ChannelMode[]).map((cm) => {
-                const locked = cm === 'on_package_hbm' && !unlocked.has('mem_hbm');
+                const locked = cm === 'on_package_hbm' && !unlocked.has('pkg_25d_cowos');
                 return (
                   <button
                     key={cm}
@@ -126,22 +126,19 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
             </div>
           </div>
 
-          {/* TDP PL1 */}
+          {/* Target TDP */}
           <div>
             <div className="flex justify-between text-xs">
-              <label htmlFor="bench-tdp" className="text-[#9BB0C4]">Package TDP (PL1)</label>
-              <span className="font-mono-spec text-[#F1F5F9]">{draft.pl1Watts}W</span>
+              <label htmlFor="bench-tdp" className="text-[#9BB0C4]">Target TDP (W)</label>
+              <span className="font-mono-spec text-[#F1F5F9]">{draft.tdpWatts}W</span>
             </div>
             <input
               id="bench-tdp"
               type="range"
               min={7}
-              max={240}
-              value={draft.pl1Watts}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                onChangeDraft({ ...draft, pl1Watts: v, pl2Watts: Math.max(v, draft.pl2Watts) });
-              }}
+              max={360}
+              value={draft.tdpWatts}
+              onChange={(e) => onChangeDraft({ ...draft, tdpWatts: Number(e.target.value) })}
               className="lab-slider mt-3"
             />
           </div>
@@ -459,6 +456,26 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
             <p className="mt-3 rounded bg-[#0B0F14] px-3 py-2 font-mono-spec text-[11px] text-[#A8BACD]">
               Forum thread: {bench.forumMeme}
             </p>
+
+            {bench.obsolescenceNotes.length > 0 && (
+              <div
+                data-testid="obsolescence-warnings"
+                className="mt-3 rounded border border-[#FB923C]/40 bg-[#FB923C]/10 px-3 py-2.5 text-xs text-[#FED7AA]"
+              >
+                <div className="flex items-center justify-between gap-2 font-semibold text-[#FDBA74]">
+                  <span className="flex items-center gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    Era Obsolescence Diagnostics ({state.year})
+                  </span>
+                  <span className="font-mono-spec">-{bench.obsolescencePenalty} pts</span>
+                </div>
+                <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-[#FED7AA]">
+                  {bench.obsolescenceNotes.map((note, idx) => (
+                    <li key={idx}>{note}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </section>
         </div>
       </div>

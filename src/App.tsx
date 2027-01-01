@@ -10,20 +10,23 @@ import {
   SANDBOX_RD_POINTS,
   advanceQuarter,
   createInitialSaveState,
+  launchPrebuiltSystem,
   launchSku,
   patchSkuDriver,
   pitchContract,
   runBenchmarkSuite,
+  togglePrebuiltActive,
   unlockTechNode,
 } from './game/simulation';
 import { hasSavedGame, loadGameState, saveGameState } from './game/storage';
-import { ChipDesign, GameScreen, SaveState, WorkspaceTab } from './game/types';
+import { ChipDesign, GameScreen, SaveState, SystemBundleForm, WorkspaceTab } from './game/types';
 import { TitleScreen } from './components/TitleScreen';
 import { HudBar } from './components/HudBar';
 import { ArchitectureLab } from './components/ArchitectureLab';
 import { BenchmarkLab } from './components/BenchmarkLab';
 import { ContractsMarket } from './components/ContractsMarket';
 import { LineupDrivers } from './components/LineupDrivers';
+import { PrebuiltBundles } from './components/PrebuiltBundles';
 import { TechTreeView } from './components/TechTreeView';
 import { EndGameModal, PauseModal } from './components/Modals';
 
@@ -266,6 +269,41 @@ export default function App() {
     [state, persistState, showToast],
   );
 
+  const handleLaunchPrebuilt = useCallback(
+    (input: {
+      name: string;
+      formFactor: SystemBundleForm;
+      cpuSkuId: string;
+      gpuSkuId?: string;
+      ramGb: number;
+      msrpUsd: number;
+    }) => {
+      const next = launchPrebuiltSystem(state, input);
+      if (next === state) {
+        soundEngine.warn();
+        showToast('Could not launch prebuilt system — check cash or CPU selection.', 'warn');
+        return;
+      }
+      soundEngine.launch();
+      setState(next);
+      persistState(next);
+      showToast(`Launched prebuilt system: ${input.name || 'OEM Rig'}!`, 'ok');
+    },
+    [state, persistState, showToast],
+  );
+
+  const handleTogglePrebuiltActive = useCallback(
+    (systemId: string) => {
+      soundEngine.click(560);
+      setState((prev) => {
+        const next = togglePrebuiltActive(prev, systemId);
+        persistState(next);
+        return next;
+      });
+    },
+    [persistState],
+  );
+
   const handleAdvanceQuarter = useCallback(() => {
     const next = advanceQuarter(state);
     soundEngine.quarterTick();
@@ -326,6 +364,9 @@ export default function App() {
         setActiveTab('lineup');
       } else if (e.key === '5') {
         soundEngine.click(680);
+        setActiveTab('bundles');
+      } else if (e.key === '6') {
+        soundEngine.click(710);
         setActiveTab('tech');
       }
     };
@@ -420,6 +461,15 @@ export default function App() {
             onPatchDriver={handlePatchDriver}
             onToggleSkuActive={handleToggleSkuActive}
             onLoadToDraft={handleLoadToDraft}
+          />
+        )}
+
+        {activeTab === 'bundles' && (
+          <PrebuiltBundles
+            state={state}
+            onLaunchBundle={handleLaunchPrebuilt}
+            onToggleBundleActive={handleTogglePrebuiltActive}
+            onPlayClick={() => soundEngine.click(580)}
           />
         )}
 

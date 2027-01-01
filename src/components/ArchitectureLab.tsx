@@ -1,31 +1,41 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Cpu, Rocket } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Cpu, Dices, Layers, Rocket, ShieldAlert } from 'lucide-react';
 import {
+  BADGE_STYLES,
+  BINNING_TIERS,
+  BOOST_CURVES,
   CHANNEL_MODES,
   COOLER_TIERS,
   DISPLAY_LABELS,
   INITIAL_DESIGNS,
+  INTERCONNECT_TIERS,
   MEDIA_ENGINES,
   MEMORY_SPECS,
+  PACKAGING_MODES,
   PROCESS_NODES,
   SEGMENT_META,
   SEGMENT_ORDER,
   UPSCALING_TIERS,
 } from '../game/constants';
 import {
+  BadgeStyle,
   BenchmarkSuiteResult,
+  BinningTier,
+  BoostCurveMode,
   ChannelMode,
   ChipCategory,
   ChipDesign,
   CoolerTier,
+  InterconnectTier,
   MarketingClaim,
   MediaEngineTier,
   MemoryType,
+  PackagingMode,
   SaveState,
   UpscalingTier,
   WorkloadId,
 } from '../game/types';
-import { getProcessNode, normalizeFloorplan } from '../game/simulation';
+import { getProcessNode, normalizeFloorplan, rollWaferBatch } from '../game/simulation';
 import { DieFloorplan } from './DieFloorplan';
 
 interface ArchitectureLabProps {
@@ -56,9 +66,43 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
   const { specs } = bench;
   const memSpec = MEMORY_SPECS[draft.memoryType];
   const node = getProcessNode(draft.processNodeId);
-  const tapeOutCostM = Number(
-    Math.max(8, Math.min(42, (draft.targetDieAreaMm2 / 140) * (10 + (28 - node.nm) * 0.55))).toFixed(1),
-  );
+  const rawTapeOutM = Math.max(8, Math.min(42, (draft.targetDieAreaMm2 / 140) * (10 + (28 - node.nm) * 0.55)));
+  const tapeOutCostM = Number((draft.isBudgetRebrand ? rawTapeOutM * 0.4 : rawTapeOutM).toFixed(1));
+  const cpuPresets = INITIAL_DESIGNS.filter((d) => d.category !== 'dGPU');
+  const gpuPresets = INITIAL_DESIGNS.filter((d) => d.category === 'dGPU');
+
+  const renderBadgeIcon = (style: BadgeStyle = 'hex') => {
+    if (style === 'prism') {
+      return (
+        <svg viewBox="0 0 24 24" className="h-5 w-5 text-[#38BDF8]" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <polygon points="12,3 21,19 3,19" />
+          <line x1="12" y1="3" x2="12" y2="19" opacity="0.6" />
+        </svg>
+      );
+    }
+    if (style === 'wafer') {
+      return (
+        <svg viewBox="0 0 24 24" className="h-5 w-5 text-[#A78BFA]" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <circle cx="12" cy="12" r="8.5" />
+          <line x1="6" y1="12" x2="18" y2="12" opacity="0.6" />
+          <line x1="12" y1="6" x2="12" y2="18" opacity="0.6" />
+        </svg>
+      );
+    }
+    if (style === 'bolt') {
+      return (
+        <svg viewBox="0 0 24 24" className="h-5 w-5 text-[#F59E0B]" fill="currentColor">
+          <polygon points="13,2 4,14 11,14 10,22 20,10 13,10" />
+        </svg>
+      );
+    }
+    return (
+      <svg viewBox="0 0 24 24" className="h-5 w-5 text-[#34D399]" fill="none" stroke="currentColor" strokeWidth="1.8">
+        <polygon points="12,2.5 20,7 20,17 12,21.5 4,17 4,7" />
+        <rect x="9" y="9" width="6" height="6" opacity="0.6" />
+      </svg>
+    );
+  };
 
   const update = <K extends keyof ChipDesign>(key: K, value: ChipDesign[K]) => {
     onChangeDraft({ ...draft, [key]: value });
@@ -91,24 +135,48 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
     <div className="panel-enter grid grid-cols-1 gap-5 lg:grid-cols-12">
       {/* LEFT COLUMN: Engineering Controls (7 cols) */}
       <div className="flex flex-col gap-4 lg:col-span-7">
-        {/* Preset & Identity Bar */}
+        {/* Preset & Custom Branding Bar */}
         <section className="rounded-lg border border-[#23303E] bg-[#111820] p-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <Cpu className="h-4 w-4 text-[#E09F3E]" />
               <h2 className="font-display text-lg font-semibold text-[#F1F5F9]">
                 Silicon Architecture Bench
               </h2>
             </div>
+            <div className="flex items-center gap-2 rounded border border-[#263443] bg-[#0B0F14] px-2.5 py-1 text-xs">
+              {renderBadgeIcon(draft.badgeStyle)}
+              <span className="font-mono-spec font-semibold text-[#F1F5F9]">
+                {draft.seriesName || 'DieWorks'} {draft.skuNumber || ''}
+              </span>
+              <span className="text-[#475569]">·</span>
+              <span className="font-mono-spec text-[#7E94AB]">{draft.socketName || 'BGA'}</span>
+            </div>
+          </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="text-[#7E94AB]">Templates:</span>
-              {INITIAL_DESIGNS.map((d) => (
+          {/* 10 Categorized CPU & GPU Presets */}
+          <div className="mt-3 space-y-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="w-16 shrink-0 text-[#6EE7B7] font-medium">CPUs/APUs</span>
+              {cpuPresets.map((d) => (
                 <button
                   key={d.id}
                   type="button"
                   onClick={() => selectPreset(d)}
-                  className="rounded border border-[#2B3A4A] bg-[#161F29] px-2.5 py-1 text-xs text-[#C7D6E5] hover:border-[#E09F3E]/60 hover:text-[#F3C471] whitespace-nowrap cursor-pointer"
+                  className="rounded border border-[#263443] bg-[#161F29] px-2 py-1 text-[11px] text-[#C7D6E5] hover:border-[#34D399]/60 hover:text-[#A7F3D0] whitespace-nowrap cursor-pointer"
+                >
+                  {d.name}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="w-16 shrink-0 text-[#FDE68A] font-medium">GPUs/AI</span>
+              {gpuPresets.map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => selectPreset(d)}
+                  className="rounded border border-[#263443] bg-[#161F29] px-2 py-1 text-[11px] text-[#C7D6E5] hover:border-[#F59E0B]/60 hover:text-[#FDE68A] whitespace-nowrap cursor-pointer"
                 >
                   {d.name}
                 </button>
@@ -116,25 +184,81 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
             </div>
           </div>
 
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-12">
-            <div className="sm:col-span-5">
-              <label htmlFor="sku-name" className="block text-xs text-[#9BB0C4]">
-                SKU Name
-              </label>
+          {/* Naming, Branding, Segment & Chip Class */}
+          <div className="mt-3.5 grid grid-cols-2 gap-2.5 sm:grid-cols-12">
+            <div className="col-span-2 sm:col-span-4">
+              <label htmlFor="sku-name" className="block text-xs text-[#9BB0C4]">Display SKU Name</label>
               <input
                 id="sku-name"
                 type="text"
                 maxLength={28}
                 value={draft.name}
                 onChange={(e) => update('name', e.target.value)}
-                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-3 py-1.5 font-mono-spec text-sm text-[#F1F5F9] focus:border-[#E09F3E] focus:outline-none"
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2.5 py-1.5 font-mono-spec text-xs text-[#F1F5F9] focus:border-[#E09F3E] focus:outline-none"
               />
             </div>
 
-            <div className="sm:col-span-4">
-              <label htmlFor="sku-segment" className="block text-xs text-[#9BB0C4]">
-                Target Segment
-              </label>
+            <div className="sm:col-span-2">
+              <label htmlFor="series-name" className="block text-xs text-[#9BB0C4]">Series</label>
+              <input
+                id="series-name"
+                type="text"
+                maxLength={14}
+                value={draft.seriesName ?? ''}
+                onChange={(e) => {
+                  const s = e.target.value;
+                  onChangeDraft({ ...draft, seriesName: s, name: `${s} ${draft.skuNumber ?? ''}`.trim() });
+                }}
+                placeholder="Falcon"
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2 py-1.5 font-mono-spec text-xs text-[#F1F5F9]"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="sku-num" className="block text-xs text-[#9BB0C4]">Model #</label>
+              <input
+                id="sku-num"
+                type="text"
+                maxLength={12}
+                value={draft.skuNumber ?? ''}
+                onChange={(e) => {
+                  const num = e.target.value;
+                  onChangeDraft({ ...draft, skuNumber: num, name: `${draft.seriesName ?? ''} ${num}`.trim() });
+                }}
+                placeholder="780X3D"
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2 py-1.5 font-mono-spec text-xs text-[#F1F5F9]"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="socket-name" className="block text-xs text-[#9BB0C4]">Socket</label>
+              <input
+                id="socket-name"
+                type="text"
+                maxLength={10}
+                value={draft.socketName ?? ''}
+                onChange={(e) => update('socketName', e.target.value)}
+                placeholder="AM5"
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2 py-1.5 font-mono-spec text-xs text-[#F1F5F9]"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="badge-style" className="block text-xs text-[#9BB0C4]">Badge</label>
+              <select
+                id="badge-style"
+                value={draft.badgeStyle ?? 'hex'}
+                onChange={(e) => update('badgeStyle', e.target.value as BadgeStyle)}
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2 py-1.5 text-xs text-[#F1F5F9]"
+              >
+                {BADGE_STYLES.map((b) => (
+                  <option key={b.id} value={b.id}>{b.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="col-span-2 sm:col-span-5">
+              <label htmlFor="sku-segment" className="block text-xs text-[#9BB0C4]">Target Segment</label>
               <select
                 id="sku-segment"
                 value={draft.segment}
@@ -143,12 +267,10 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
                   const autoCat: ChipCategory = seg === 'discrete_gpu' ? 'dGPU' : draft.category === 'dGPU' ? 'APU' : draft.category;
                   onChangeDraft({ ...draft, segment: seg, category: autoCat });
                 }}
-                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2.5 py-1.5 text-sm text-[#F1F5F9] focus:border-[#E09F3E] focus:outline-none"
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#F1F5F9]"
               >
                 {SEGMENT_ORDER.map((seg) => (
-                  <option key={seg} value={seg}>
-                    {SEGMENT_META[seg].label}
-                  </option>
+                  <option key={seg} value={seg}>{SEGMENT_META[seg].label}</option>
                 ))}
               </select>
             </div>
@@ -174,6 +296,21 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="col-span-2 sm:col-span-4 flex items-end">
+              <button
+                type="button"
+                onClick={() => update('isBudgetRebrand', !draft.isBudgetRebrand)}
+                className={`flex w-full items-center justify-center gap-1.5 rounded border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  draft.isBudgetRebrand
+                    ? 'border-[#F87171]/70 bg-[#F87171]/15 text-[#FECACA]'
+                    : 'border-[#2B3A4A] bg-[#0B0F14] text-[#9BB0C4] hover:border-[#F87171]/40'
+                }`}
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                <span>{draft.isBudgetRebrand ? 'Rebrand Trap ON (-60% fee)' : 'Budget Rebrand Trap'}</span>
+              </button>
             </div>
           </div>
         </section>
@@ -224,9 +361,9 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
           <div className="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <div className="flex justify-between text-xs">
-                <label htmlFor="die-area" className="text-[#9BB0C4]">Target Die Area</label>
+                <label htmlFor="die-area" className="text-[#9BB0C4]">Target Die Area (node-scaled)</label>
                 <span className="font-mono-spec text-[#F1F5F9]">
-                  {draft.targetDieAreaMm2} mm² · Yield {specs.yieldPct}% · ${specs.siliconCostUsd}/die
+                  {specs.dieAreaMm2} mm² effective (min {specs.minDieAreaMm2}) · Yield {specs.yieldPct}% · ${specs.siliconCostUsd}/die
                 </span>
               </div>
               <input
@@ -310,10 +447,10 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
           <div className="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 border-t border-[#1D2835] pt-4 sm:grid-cols-2">
             <div>
               <div className="flex items-center justify-between text-xs">
-                <label htmlFor="cpu-cores" className="text-[#9BB0C4]">CPU Cores</label>
+                <label htmlFor="cpu-cores" className="text-[#9BB0C4]">P-Cores (Performance)</label>
                 <div className="flex items-center gap-2">
                   <span className="font-mono-spec text-[#F1F5F9]">
-                    {draft.cpuCores}C / {draft.smtEnabled ? draft.cpuCores * 2 : draft.cpuCores}T
+                    {draft.cpuCores}P / {specs.totalThreads}T
                   </span>
                   <button
                     type="button"
@@ -342,6 +479,60 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
 
             <div>
               <div className="flex justify-between text-xs">
+                <label htmlFor="e-cores" className="text-[#9BB0C4]">E-Cores (Hybrid Efficiency)</label>
+                <span className="font-mono-spec text-[#2DD4BF]">{draft.eCores ?? 0}E · {specs.totalCores}C total</span>
+              </div>
+              <input
+                id="e-cores"
+                type="range"
+                min={0}
+                max={16}
+                step={2}
+                value={draft.eCores ?? 0}
+                onChange={(e) => update('eCores', Number(e.target.value))}
+                className="lab-slider mt-1.5"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs">
+                <label htmlFor="core-clusters" className="text-[#9BB0C4]">CCD / Core Clusters (L3 Slices)</label>
+                <span className="font-mono-spec text-[#DDD6FE]">{draft.coreClusters ?? 1} CCD · Base {specs.baseL3CacheMb}MB</span>
+              </div>
+              <input
+                id="core-clusters"
+                type="range"
+                min={1}
+                max={4}
+                step={1}
+                value={draft.coreClusters ?? 1}
+                onChange={(e) => update('coreClusters', Number(e.target.value))}
+                className="lab-slider mt-1.5"
+              />
+            </div>
+
+            <div>
+              <span className="block text-xs text-[#9BB0C4]">Stacked 3D V-Cache ({specs.l3CacheMb}MB total L3)</span>
+              <div className="mt-1 grid grid-cols-3 gap-1">
+                {[0, 1, 2].map((stk) => (
+                  <button
+                    key={stk}
+                    type="button"
+                    onClick={() => update('vCacheStacks', stk)}
+                    className={`rounded border py-1 text-xs font-medium cursor-pointer ${
+                      (draft.vCacheStacks ?? 0) === stk
+                        ? 'border-[#A78BFA] bg-[#A78BFA]/20 text-[#DDD6FE]'
+                        : 'border-[#263443] bg-[#0B0F14] text-[#8EA3B8]'
+                    }`}
+                  >
+                    {stk === 0 ? 'None' : `+${stk * 64}MB`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs">
                 <label htmlFor="igpu-units" className="text-[#9BB0C4]">
                   {draft.category === 'dGPU' ? 'Compute Units / SMs' : 'iGPU Execution Units'}
                 </label>
@@ -355,23 +546,6 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
                 step={2}
                 value={draft.igpuUnits}
                 onChange={(e) => update('igpuUnits', Number(e.target.value))}
-                className="lab-slider mt-1.5"
-              />
-            </div>
-
-            <div>
-              <div className="flex justify-between text-xs">
-                <label htmlFor="shader-boost" className="text-[#9BB0C4]">Shader Voltage / Clock Target</label>
-                <span className="font-mono-spec text-[#F1F5F9]">{draft.shaderClockBoostPct}%</span>
-              </div>
-              <input
-                id="shader-boost"
-                type="range"
-                min={75}
-                max={120}
-                step={5}
-                value={draft.shaderClockBoostPct}
-                onChange={(e) => update('shaderClockBoostPct', Number(e.target.value))}
                 className="lab-slider mt-1.5"
               />
             </div>
@@ -398,6 +572,118 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
           </div>
         </section>
 
+        {/* 1B. Chiplet, Packaging & Silicon Binning */}
+        <section className="rounded-lg border border-[#23303E] bg-[#111820] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-[#A78BFA]" />
+              <h3 className="font-display text-sm font-semibold text-[#F1F5F9]">
+                Chiplet Packaging &amp; Silicon Lottery Binning
+              </h3>
+            </div>
+            <span className="font-mono-spec text-xs text-[#9BB0C4]">
+              {specs.interconnectBonusLabel} · Lot #{draft.waferLotId ?? 401}
+            </span>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {(Object.keys(PACKAGING_MODES) as PackagingMode[]).map((pm) => {
+              const info = PACKAGING_MODES[pm];
+              const active = (draft.packagingMode ?? 'monolithic') === pm;
+              return (
+                <button
+                  key={pm}
+                  type="button"
+                  onClick={() => {
+                    onPlayClick();
+                    update('packagingMode', pm);
+                  }}
+                  className={`rounded border px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                    active
+                      ? 'border-[#A78BFA] bg-[#A78BFA]/12 text-[#EDE9FE]'
+                      : 'border-[#263443] bg-[#161F29] text-[#C7D6E5] hover:border-[#3A4D62]'
+                  }`}
+                >
+                  <div className="text-xs font-semibold">{info.shortLabel}</div>
+                  <div className="mt-0.5 text-[11px] opacity-75">+${info.costUsd} pkg · {info.latencyNs}ns</div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label htmlFor="ic-tier" className="block text-xs text-[#9BB0C4]">Interconnect Fabric</label>
+              <select
+                id="ic-tier"
+                value={draft.interconnectTier ?? 'standard'}
+                onChange={(e) => update('interconnectTier', e.target.value as InterconnectTier)}
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#F1F5F9]"
+              >
+                {(Object.keys(INTERCONNECT_TIERS) as InterconnectTier[]).map((t) => (
+                  <option key={t} value={t}>
+                    {INTERCONNECT_TIERS[t].label} (+${INTERCONNECT_TIERS[t].costUsd})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="iod-node" className="block text-xs text-[#9BB0C4]">I/O Die Process</label>
+              <select
+                id="iod-node"
+                value={draft.ioDieNodeId ?? draft.processNodeId}
+                onChange={(e) => update('ioDieNodeId', e.target.value)}
+                className="mt-1 w-full rounded border border-[#2B3A4A] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#F1F5F9]"
+              >
+                {PROCESS_NODES.map((n) => (
+                  <option key={n.id} value={n.id}>{n.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-col justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  onPlayClick();
+                  onChangeDraft(rollWaferBatch(draft));
+                }}
+                className="flex items-center justify-center gap-1.5 rounded border border-[#E09F3E]/50 bg-[#E09F3E]/12 px-3 py-1.5 text-xs font-medium text-[#F3C471] hover:bg-[#E09F3E]/20 cursor-pointer"
+              >
+                <Dices className="h-3.5 w-3.5" />
+                <span>Roll Wafer Batch</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-3 grid grid-cols-3 gap-1.5">
+            {(Object.keys(BINNING_TIERS) as BinningTier[]).map((bt) => {
+              const info = BINNING_TIERS[bt];
+              const active = (draft.binningTier ?? 'mainstream') === bt;
+              return (
+                <button
+                  key={bt}
+                  type="button"
+                  onClick={() => update('binningTier', bt)}
+                  className={`rounded border px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                    active
+                      ? bt === 'golden'
+                        ? 'border-[#F59E0B] bg-[#F59E0B]/15 text-[#FDE68A]'
+                        : 'border-[#38BDF8] bg-[#38BDF8]/12 text-[#BAE6FD]'
+                      : 'border-[#263443] bg-[#0B0F14] text-[#8EA3B8]'
+                  }`}
+                >
+                  <div className="font-semibold">{info.label}</div>
+                  <div className="font-mono-spec text-[10px] opacity-75">
+                    {Math.round((info.clockMult - 1) * 100) >= 0 ? `+${Math.round((info.clockMult - 1) * 100)}` : Math.round((info.clockMult - 1) * 100)}% clk
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
         {/* 2. Shared Memory & Bandwidth (THE iGPU KILLER) */}
         <section className="rounded-lg border border-[#23303E] bg-[#111820] p-4">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -413,7 +699,7 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
           <div className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
             {(Object.keys(CHANNEL_MODES) as ChannelMode[]).map((cm) => {
               const mode = CHANNEL_MODES[cm];
-              const locked = cm === 'on_package_hbm' && !unlocked.has('mem_hbm');
+              const locked = cm === 'on_package_hbm' && !unlocked.has('pkg_25d_cowos');
               const active = draft.channelMode === cm;
               return (
                 <button
@@ -603,39 +889,40 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
           <div className="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
             <div>
               <div className="flex justify-between text-xs">
-                <label htmlFor="pl1" className="text-[#9BB0C4]">PL1 Sustained TDP</label>
-                <span className="font-mono-spec text-[#F1F5F9]">{draft.pl1Watts}W</span>
+                <label htmlFor="target-tdp" className="text-[#9BB0C4]">Target TDP (W)</label>
+                <span className="font-mono-spec text-[#F1F5F9]">{draft.tdpWatts}W</span>
               </div>
               <input
-                id="pl1"
+                id="target-tdp"
                 type="range"
                 min={7}
-                max={250}
+                max={360}
                 step={1}
-                value={draft.pl1Watts}
-                onChange={(e) => {
-                  const pl1 = Number(e.target.value);
-                  onChangeDraft({ ...draft, pl1Watts: pl1, pl2Watts: Math.max(pl1, draft.pl2Watts) });
-                }}
+                value={draft.tdpWatts}
+                onChange={(e) => update('tdpWatts', Number(e.target.value))}
                 className="lab-slider mt-1.5"
               />
             </div>
 
-            <div>
-              <div className="flex justify-between text-xs">
-                <label htmlFor="pl2" className="text-[#9BB0C4]">PL2 Boost Ceiling</label>
-                <span className="font-mono-spec text-[#F1F5F9]">{draft.pl2Watts}W</span>
+            <div className="rounded border border-[#1E2A36] bg-[#0B0F14] px-3 py-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#9BB0C4]">Tape-Out Risk</span>
+                <span
+                  data-testid="tapeout-risk-pct"
+                  className={`font-mono-spec font-semibold ${
+                    specs.tapeOutRiskPct >= 34
+                      ? 'text-[#F87171]'
+                      : specs.tapeOutRiskPct >= 18
+                      ? 'text-[#F3C471]'
+                      : 'text-[#34D399]'
+                  }`}
+                >
+                  {specs.tapeOutRiskPct}%
+                </span>
               </div>
-              <input
-                id="pl2"
-                type="range"
-                min={Math.max(10, draft.pl1Watts)}
-                max={320}
-                step={5}
-                value={draft.pl2Watts}
-                onChange={(e) => update('pl2Watts', Number(e.target.value))}
-                className="lab-slider mt-1.5"
-              />
+              <p className="mt-0.5 text-[11px] leading-snug text-[#7E94AB]">
+                {specs.tapeOutRiskNote}
+              </p>
             </div>
 
             <div className="sm:col-span-2">
@@ -655,6 +942,45 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
                 onChange={(e) => update('smartShiftBias', Number(e.target.value))}
                 className="lab-slider mt-1.5"
               />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs">
+                <label htmlFor="undervolt" className="text-[#9BB0C4]">Undervolt / Voltage Offset</label>
+                <span className={`font-mono-spec ${specs.crashRiskPct >= 15 ? 'text-[#F87171]' : 'text-[#34D399]'}`}>
+                  {(draft.undervoltMv ?? 0) > 0 ? `+${draft.undervoltMv}` : draft.undervoltMv ?? 0} mV · {specs.crashRiskPct}% crash risk
+                </span>
+              </div>
+              <input
+                id="undervolt"
+                type="range"
+                min={-120}
+                max={60}
+                step={10}
+                value={draft.undervoltMv ?? 0}
+                onChange={(e) => update('undervoltMv', Number(e.target.value))}
+                className="lab-slider mt-1.5"
+              />
+            </div>
+
+            <div>
+              <span className="block text-xs text-[#9BB0C4]">Boost Curve Profile</span>
+              <div className="mt-1 grid grid-cols-3 gap-1">
+                {(Object.keys(BOOST_CURVES) as BoostCurveMode[]).map((bc) => (
+                  <button
+                    key={bc}
+                    type="button"
+                    onClick={() => update('boostCurve', bc)}
+                    className={`rounded border py-1 text-xs font-medium cursor-pointer ${
+                      (draft.boostCurve ?? 'balanced') === bc
+                        ? 'border-[#E09F3E] bg-[#E09F3E]/15 text-[#F3C471]'
+                        : 'border-[#263443] bg-[#0B0F14] text-[#8EA3B8]'
+                    }`}
+                  >
+                    {BOOST_CURVES[bc].label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div>
@@ -848,7 +1174,9 @@ export const ArchitectureLab: React.FC<ArchitectureLabProps> = ({
                 className="flex flex-1 items-center justify-center gap-2 rounded bg-[#E09F3E] px-4 py-2.5 text-sm font-semibold text-[#0B0F14] transition-colors hover:bg-[#F3C471] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
               >
                 <Rocket className="h-4 w-4" />
-                <span>Launch SKU ({state.sandboxMode ? 'Free' : `$${tapeOutCostM}M`})</span>
+                <span>
+                  Launch SKU ({state.sandboxMode ? 'Free' : `$${tapeOutCostM}M`} · {specs.tapeOutRiskPct}% risk)
+                </span>
               </button>
               <button
                 type="button"

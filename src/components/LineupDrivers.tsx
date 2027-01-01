@@ -113,6 +113,27 @@ export const LineupDrivers: React.FC<LineupDriversProps> = ({
                   <h3 className="font-display mt-0.5 text-lg font-semibold text-[#F1F5F9]">
                     {sku.design.name}
                   </h3>
+                  {sku.tapeOutStatus && (
+                    <div
+                      className={`mt-1 font-mono-spec text-[11px] ${
+                        sku.tapeOutStatus === 'respin_delayed'
+                          ? 'text-[#F87171]'
+                          : sku.tapeOutStatus === 'errata_patched'
+                          ? 'text-[#A78BFA]'
+                          : 'text-[#34D399]'
+                      }`}
+                    >
+                      Tape-Out:{' '}
+                      {sku.tapeOutStatus === 'clean'
+                        ? 'Clean'
+                        : sku.tapeOutStatus === 'errata_patched'
+                        ? 'Errata Patched'
+                        : `Mask Respin${sku.respinCostM ? ` (+$${sku.respinCostM}M)` : ''}`}
+                    </div>
+                  )}
+                  {sku.errataNote && (
+                    <p className="mt-0.5 text-[11px] text-[#8EA3B8]">{sku.errataNote}</p>
+                  )}
                 </div>
                 <div className="text-right">
                   <div className="font-mono-spec text-sm font-bold text-[#F3C471]">

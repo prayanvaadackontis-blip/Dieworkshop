@@ -19,7 +19,8 @@ const TABS: { id: WorkspaceTab; label: string; keyNum: string }[] = [
   { id: 'benchmark', label: 'Benchmark Lab', keyNum: '2' },
   { id: 'market', label: 'Contracts & Market', keyNum: '3' },
   { id: 'lineup', label: 'Lineup & Drivers', keyNum: '4' },
-  { id: 'tech', label: 'R&D Tech Tree', keyNum: '5' },
+  { id: 'bundles', label: 'Prebuilt Bundles', keyNum: '5' },
+  { id: 'tech', label: 'R&D Tech Tree', keyNum: '6' },
 ];
 
 export const HudBar: React.FC<HudBarProps> = ({
@@ -35,7 +36,7 @@ export const HudBar: React.FC<HudBarProps> = ({
   const era = getCurrentEra(state.year);
 
   return (
-    <div className="sticky top-0 z-30 border-b border-[#23303E] bg-[#0E141B]/95">
+    <div className="sticky top-0 z-30 border-b border-[#23303E] bg-[#0E141B]">
       {/* Row 1: Compact Game Telemetry Perimeter */}
       <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 py-2.5 sm:px-6">
         <div className="flex items-center gap-4">

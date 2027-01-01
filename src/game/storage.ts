@@ -19,6 +19,16 @@ export function loadGameState(): SaveState | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SaveState;
     if (!parsed || parsed.version !== 1 || typeof parsed.cashM !== 'number') return null;
+    if (parsed.activeDraft && typeof parsed.activeDraft.tdpWatts !== 'number') {
+      parsed.activeDraft.tdpWatts = 65;
+    }
+    if (Array.isArray(parsed.launchedSkus)) {
+      for (const sku of parsed.launchedSkus) {
+        if (sku?.design && typeof sku.design.tdpWatts !== 'number') {
+          sku.design.tdpWatts = 65;
+        }
+      }
+    }
     return parsed;
   } catch {
     return null;

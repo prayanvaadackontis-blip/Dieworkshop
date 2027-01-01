@@ -1,20 +1,26 @@
 import {
+  BINNING_TIERS,
+  BOOST_CURVES,
   CHANNEL_MODES,
   COOLER_TIERS,
   ERAS,
   INITIAL_CONTRACTS,
   INITIAL_DESIGNS,
   INITIAL_RIVALS,
+  INTERCONNECT_TIERS,
   MARKET_EVENT_DECK,
   MEDIA_ENGINES,
   MEMORY_SPECS,
+  PACKAGING_MODES,
   PROCESS_NODES,
   SEGMENT_META,
+  SYSTEM_FORMS,
   TECH_TREE,
   UPSCALING_TIERS,
 } from './constants';
 import {
   BenchmarkSuiteResult,
+  BinningTier,
   BottleneckKey,
   BottleneckSlice,
   ChipDesign,
@@ -25,9 +31,11 @@ import {
   LaunchedSku,
   NewsEvent,
   OemContract,
+  PrebuiltSystem,
   ProcessNode,
   RivalChip,
   SaveState,
+  SystemBundleForm,
   WorkloadId,
   WorkloadResult,
 } from './types';
@@ -118,36 +126,139 @@ export interface MarketModifiers {
 
 export function deriveChipSpecs(design: ChipDesign, mods: MarketModifiers = {}): DerivedChipSpecs {
   const node = getProcessNode(design.processNodeId);
+  const ioDieNode = getProcessNode(design.ioDieNodeId ?? design.processNodeId);
   const mem = MEMORY_SPECS[design.memoryType];
   const ch = CHANNEL_MODES[design.channelMode];
   const cooler = COOLER_TIERS[design.coolerTier];
   const media = MEDIA_ENGINES[design.mediaEngine];
+  const pkg = PACKAGING_MODES[design.packagingMode ?? 'monolithic'];
+  const ic = INTERCONNECT_TIERS[design.interconnectTier ?? 'standard'];
+  const bin = BINNING_TIERS[design.binningTier ?? 'mainstream'];
+  const boost = BOOST_CURVES[design.boostCurve ?? 'balanced'];
   const unlocked = new Set(mods.unlockedTechIds ?? []);
 
+  const has = (id: string) => unlocked.has(id);
+  const hasHybridTensorSynergy = has('pkg_hybrid_3d') && has('gpu_matrix_tensor');
+
   const waferMult =
-    (mods.waferPriceMultiplier ?? 1.0) * (unlocked.has('node_3nm') ? 0.88 : 1.0);
+    (mods.waferPriceMultiplier ?? 1.0) *
+    (has('litho_high_na') ? 0.92 : 1.0) *
+    (has('pkg_chiplet_ucie') && (design.packagingMode ?? 'monolithic') !== 'monolithic' ? 0.88 : 1.0);
   const dramMult = mods.dramPriceMultiplier ?? 1.0;
-  const defectMult = unlocked.has('yield_opt_1') ? 0.72 : 1.0;
-  const cacheBwBonus = unlocked.has('cache_slc') ? 1.18 : 1.0;
-  const compressionBonus = unlocked.has('dcc_compression') ? 15 : 0;
-  const smartShiftBonus = unlocked.has('smartshift_v2') ? 1.12 : 1.0;
+  const defectMult =
+    (has('pwr_wafer_sort') ? 0.76 : 1.0) *
+    (has('litho_euv') && (design.processNodeId === '5nm' || design.processNodeId === '3nm') ? 0.9 : 1.0) *
+    (has('litho_duv_mp') && design.targetDieAreaMm2 > 260 ? 1.08 : 1.0);
+  const densityTechBonus = has('litho_high_na') ? 1.14 : 1.0;
+  const leakageTechMult =
+    (has('litho_gaa_bspd') ? 0.82 : 1.0) * (has('pwr_dvfs_telem') ? 0.94 : 1.0);
+  const cacheBwBonus =
+    (has('cpu_cache_hier') ? 1.22 : 1.0) * (has('pkg_hybrid_3d') && (design.vCacheStacks ?? 0) > 0 ? 1.15 : 1.0);
+  const compressionBonus = has('mem_dcc') ? 15 : 0;
+  const fabricBwBonus = has('mem_on_die_fabric') ? 1.15 : 1.0;
+  const monoClockBonus = has('pkg_mono_reticle') && (design.packagingMode ?? 'monolithic') === 'monolithic' ? 1.08 : 1.0;
+  const vrmBoostBonus = has('pwr_ivr_vrm') ? 1.1 : 1.0;
+  const heteroEffBonus = has('cpu_hetero_pe') ? ((design.eCores ?? 0) > 0 ? 1.18 : 1.06) : 1.0;
+  const dvfsBatteryBonus = has('pwr_dvfs_telem') ? 1.12 : 1.0;
+  const oooPowerSpike = has('cpu_ooo_sched') ? 1.05 : 1.0;
+  const pcieCxlMarginBonus = has('mem_pcie_cxl') && (design.segment === 'workstation' || design.segment === 'discrete_gpu') ? 1.2 : 1.0;
 
   const floor = normalizeFloorplan(design.floorplan);
+  const eCores = clamp(design.eCores ?? 0, 0, 16);
+  const coreClusters = clamp(design.coreClusters ?? Math.max(1, Math.ceil((design.cpuCores + eCores * 0.5) / 8)), 1, 4);
+  const vCacheStacks = clamp(design.vCacheStacks ?? 0, 0, 2);
+  const undervoltMv = clamp(design.undervoltMv ?? 0, -120, 60);
 
-  // Physical die area combines target die budget plus modest floor based on fixed compute/media blocks
-  const dieAreaMm2 = Math.round(clamp(design.targetDieAreaMm2, 68, 420));
+  const totalCores = design.cpuCores + eCores;
+  const totalThreads = (design.smtEnabled ? design.cpuCores * 2 : design.cpuCores) + eCores;
+
+  // Dynamic minimum die footprint reacts to core count, E-cores, CCDs, EUs, AI/RT blocks, media, and node shrink
+  const rawBlockFootprint =
+    design.cpuCores * 10.2 +
+    eCores * 3.8 +
+    design.igpuUnits * 4.4 +
+    design.rtAiBlockLevel * 12 +
+    coreClusters * 6 +
+    media.areaMm2 +
+    ch.channelMultiplier * 8;
+  const minDieAreaMm2 = Math.round(
+    clamp(rawBlockFootprint / Math.pow(node.densityIndex / 0.85, 0.58), 40, 440),
+  );
+
+  // Node shrink naturally reduces effective die size relative to 14nm baseline while respecting min footprint
+  const nodeShrinkScale = Math.pow(0.85 / (node.densityIndex * densityTechBonus), 0.34);
+  const scaledTargetMm2 = design.targetDieAreaMm2 * nodeShrinkScale;
+  const dieAreaMm2 = Math.round(clamp(Math.max(minDieAreaMm2, scaledTargetMm2), 42, 460));
+
   const cpuAreaMm2 = Number(((dieAreaMm2 * floor.cpuPct) / 100).toFixed(1));
   const igpuAreaMm2 = Number(((dieAreaMm2 * floor.igpuPct) / 100).toFixed(1));
   const cacheAreaMm2 = Number(((dieAreaMm2 * floor.cachePct) / 100).toFixed(1));
   const ioAreaMm2 = Number(((dieAreaMm2 * floor.ioPct) / 100).toFixed(1));
 
-  // L3/SLC Cache MB scales with allocated cache area and node density
-  const l3CacheMb = Math.max(4, Math.round(cacheAreaMm2 * node.densityIndex * 1.45));
-  const transistorBillions = Number(((dieAreaMm2 * node.densityIndex * 0.095)).toFixed(1));
+  // L3/SLC Cache scales naturally with clusters/CCDs, P-cores, E-cores, cache floorplan %, and node density
+  // PLUS optional Stacked 3D V-Cache (+64MB per stack)
+  const baseL3CacheMb = Math.max(
+    4,
+    Math.round(
+      coreClusters * 12 +
+        design.cpuCores * 1.5 +
+        eCores * 0.75 +
+        cacheAreaMm2 * node.densityIndex * densityTechBonus * 0.52,
+    ),
+  );
+  const vCacheMb = vCacheStacks * 64;
+  const l3CacheMb = baseL3CacheMb + vCacheMb;
+  const transistorBillions = Number(
+    (dieAreaMm2 * node.densityIndex * densityTechBonus * 0.095 + vCacheMb * 0.072).toFixed(1),
+  );
 
-  const { diesPerWafer, yieldPct } = calculateWaferYield(dieAreaMm2, node.defectDensity * defectMult);
-  const goodDies = Math.max(1, diesPerWafer * (yieldPct / 100));
-  const siliconCostUsd = Number(((node.waferCostUsd * waferMult) / goodDies).toFixed(2));
+  // Packaging & chiplet yield model
+  const chipletCount = pkg.id === 'monolithic' ? 1 : coreClusters;
+  const effectiveDefectDensity = node.defectDensity * defectMult;
+  let diesPerWafer = 0;
+  let yieldPct = 0;
+  let siliconCostUsd = 0;
+
+  if (chipletCount > 1) {
+    // Compute dies split into smaller CCDs -> dramatically better yield on high-core/high-EU chips!
+    const computeDieArea = Math.max(24, (cpuAreaMm2 + igpuAreaMm2 + cacheAreaMm2) / chipletCount);
+    const ccdYield = calculateWaferYield(computeDieArea, effectiveDefectDensity);
+    const ccdGood = Math.max(1, ccdYield.diesPerWafer * (ccdYield.yieldPct / 100));
+    const allCcdCost = ((node.waferCostUsd * waferMult) / ccdGood) * chipletCount;
+
+    // Separate I/O die on ioDieNodeId (cheaper mature node option!)
+    const iodArea = Math.max(26, ioAreaMm2 * 1.15);
+    const iodYield = calculateWaferYield(iodArea, ioDieNode.defectDensity * defectMult);
+    const iodGood = Math.max(1, iodYield.diesPerWafer * (iodYield.yieldPct / 100));
+    const iodCost = (ioDieNode.waferCostUsd * waferMult) / iodGood;
+
+    diesPerWafer = Math.round(ccdYield.diesPerWafer / chipletCount);
+    yieldPct = ccdYield.yieldPct;
+    siliconCostUsd = Number(((allCcdCost + iodCost) * bin.costMult).toFixed(2));
+  } else {
+    const mono = calculateWaferYield(dieAreaMm2, effectiveDefectDensity);
+    diesPerWafer = mono.diesPerWafer;
+    yieldPct = mono.yieldPct;
+    const goodDies = Math.max(1, mono.diesPerWafer * (mono.yieldPct / 100));
+    siliconCostUsd = Number((((node.waferCostUsd * waferMult) / goodDies) * bin.costMult).toFixed(2));
+  }
+
+  // Cross-die interconnect latency (UCIe link tech cuts cross-die penalty by 25%)
+  const ucieLatencyMult = has('pkg_chiplet_ucie') ? 0.75 : 1.0;
+  const rawLatency =
+    pkg.id === 'monolithic'
+      ? 0
+      : pkg.latencyNs *
+        (1 - ic.latencyReductionPct / 100) *
+        (1 + Math.max(0, chipletCount - 2) * 0.14) *
+        ucieLatencyMult;
+  const crossDieLatencyNs = Number(Math.max(0, rawLatency).toFixed(1));
+  const interconnectBonusLabel =
+    pkg.id === 'monolithic'
+      ? has('pkg_mono_reticle')
+        ? 'Monolithic Reticle Ring (0 ns · +8% clocks)'
+        : 'Monolithic On-Die Ring (0 ns)'
+      : `${ic.label}${has('pkg_chiplet_ucie') ? ' + UCIe' : ''} · ${crossDieLatencyNs} ns hop`;
 
   // Memory controller & PHY / DRAM cost scaling
   const effectiveCompressionPct = clamp(design.memoryCompressionPct + compressionBonus, 0, 58);
@@ -159,27 +270,36 @@ export function deriveChipSpecs(design: ChipDesign, mods: MarketModifiers = {}):
     ).toFixed(2),
   );
   const packagingAndIoCostUsd = Number(
-    (6.5 + media.costUsd + design.rtAiBlockLevel * 5.2 + (design.vrrSupport ? 1.8 : 0) + ioAreaMm2 * 0.08).toFixed(2),
+    (
+      pkg.costUsd +
+      (pkg.id === 'monolithic' ? 0 : ic.costUsd) +
+      vCacheStacks * 18 +
+      media.costUsd +
+      design.rtAiBlockLevel * 5.2 +
+      (design.vrrSupport ? 1.8 : 0) +
+      ioAreaMm2 * 0.08
+    ).toFixed(2),
   );
   const coolerCostUsd = cooler.extraBomUsd;
   const bomCostUsd = Number(
     (siliconCostUsd + memoryControllerCostUsd + packagingAndIoCostUsd + coolerCostUsd).toFixed(2),
   );
-  const grossMarginUsd = Number((design.msrpUsd - bomCostUsd).toFixed(2));
+  const grossMarginUsd = Number(
+    ((design.msrpUsd - bomCostUsd) * (design.msrpUsd > bomCostUsd ? pcieCxlMarginBonus : 1)).toFixed(2),
+  );
   const grossMarginPct = design.msrpUsd > 0 ? Number(((grossMarginUsd / design.msrpUsd) * 100).toFixed(1)) : 0;
 
   // Bandwidth math (GB/s)
-  // MT/s * bytesPerTransferPerChannel * channels / 1000
   const effectiveMtps = clamp(design.memoryMtps, mem.minMtps, mem.maxMtps);
   const peakBandwidthGbs = Number(
     ((effectiveMtps * mem.bytesPerTransferPerChannel * rawChannels) / 1000).toFixed(1),
   );
 
-  // Cache hit rate reduces off-chip RAM pressure
-  const cacheShield = 1 + Math.min(0.45, l3CacheMb / 180) * (cacheBwBonus - 1 + 0.55);
+  // Cache hit rate reduces off-chip RAM pressure (V-Cache & Cache Hierarchy tech shine here!)
+  const cacheShield = 1 + Math.min(0.68, l3CacheMb / 190) * (cacheBwBonus - 1 + 0.58);
   const compressionMult = 1 / (1 - effectiveCompressionPct / 120);
   const effectiveBandwidthGbs = Number(
-    (peakBandwidthGbs * ch.efficiencyFactor * cacheShield * compressionMult).toFixed(1),
+    (peakBandwidthGbs * ch.efficiencyFactor * fabricBwBonus * cacheShield * compressionMult).toFixed(1),
   );
 
   let bandwidthEfficiencyNote = 'Balanced shared-memory feed.';
@@ -187,20 +307,30 @@ export function deriveChipSpecs(design: ChipDesign, mods: MarketModifiers = {}):
     bandwidthEfficiencyNote = 'Single-channel 64-bit bus cuts iGPU throughput ~40–50%.';
   } else if (design.channelMode === 'on_package_hbm' || mem.id === 'HBM2E') {
     bandwidthEfficiencyNote = 'On-package high-width stack eliminates standard RAM bottlenecks.';
+  } else if (vCacheStacks > 0) {
+    bandwidthEfficiencyNote = `3D V-Cache (+${vCacheMb}MB stacked) drastically reduces off-chip DRAM misses.`;
   } else if (design.channelMode === 'quad' || mem.id === 'GDDR6') {
     bandwidthEfficiencyNote = 'Wide bus feeds high-EU graphics cleanly.';
   } else if (l3CacheMb >= 48) {
     bandwidthEfficiencyNote = `Large ${l3CacheMb}MB L3/SLC cache softens off-chip memory fetches.`;
   }
 
-  // Power, clocks & thermal equilibrium
-  const nominalSustainedWatts = Math.min(design.pl1Watts, design.pl2Watts);
+  // Power, voltage tuning, boost curve & thermal equilibrium (single unified Target TDP)
+  const tdpWatts = clamp(design.tdpWatts, 7, 360);
+  const uvPowerMult = clamp(1 + undervoltMv / 380, 0.72, 1.18);
+  const interconnectPowerW = pkg.id === 'monolithic' ? 0 : ic.powerW + (chipletCount - 1) * 1.5;
+  const activeDynamicDemandW =
+    tdpWatts *
+    boost.powerMult *
+    uvPowerMult *
+    oooPowerSpike *
+    (0.85 + node.leakageFactor * leakageTechMult * 0.14);
+  const nominalSustainedWatts = Number(clamp(activeDynamicDemandW + interconnectPowerW * 0.35, 5, 480).toFixed(1));
   const coolerCeiling = cooler.maxSustainedWatts;
   const ambientPenalty = Math.max(0, (design.ambientTempC - 22) * 0.85);
-  // Temp delta = W * R_th + ambient
   const rawTempC = design.ambientTempC + nominalSustainedWatts * cooler.thermalResistance;
   const tjMax = 95;
-  let peakTempC = Math.min(102, rawTempC + (node.leakageFactor - 0.9) * 8);
+  let peakTempC = Math.min(102, rawTempC + (node.leakageFactor * leakageTechMult * bin.leakageMult - 0.9) * 8);
   let throttlePct = 0;
   let sustainedWatts = nominalSustainedWatts;
 
@@ -214,41 +344,134 @@ export function deriveChipSpecs(design: ChipDesign, mods: MarketModifiers = {}):
     sustainedWatts = nominalSustainedWatts * (1 - throttlePct / 120);
   }
 
+  const estimatedPackageWatts = Number((sustainedWatts + interconnectPowerW).toFixed(1));
+
   const fanLoadRatio = clamp((sustainedWatts + ambientPenalty) / Math.max(8, coolerCeiling), 0.1, 1.35);
   const fanNoiseDba =
     cooler.noiseMaxDba === 0 ? 0 : Math.round(clamp(16 + (cooler.noiseMaxDba - 16) * Math.pow(fanLoadRatio, 0.85), 14, 52));
 
-  // Clocks respond to process node, area density headroom, power budget & SmartShift bias
+  // Instability / crash risk from aggressive undervolting, boost curves, heat, or weak binning
+  const uvRisk = undervoltMv < -45 ? Math.round((Math.abs(undervoltMv) - 45) * 0.42) : 0;
+  const ocRisk = design.shaderClockBoostPct > 110 ? Math.round((design.shaderClockBoostPct - 110) * 0.5) : 0;
+  const heatRisk = peakTempC >= 95 ? 8 : peakTempC >= 90 ? 3 : 0;
+  const crashRiskPct = clamp(
+    Math.round(uvRisk + ocRisk + boost.crashDelta + heatRisk - bin.stabilityBonus),
+    0,
+    48,
+  );
+
+  // Tape-Out Risk calculation (process complexity, oversized dies, chiplets/3D, & R&D tech modifiers)
+  const nodeRisk =
+    design.processNodeId === '3nm'
+      ? 22
+      : design.processNodeId === '5nm'
+      ? 14
+      : design.processNodeId === '7nm'
+      ? 8
+      : design.processNodeId === '14nm'
+      ? 4
+      : 0;
+  const sizeRisk = dieAreaMm2 > 290 ? 12 : dieAreaMm2 > 220 ? 5 : 0;
+  const pkgRisk = pkg.id === 'interposer_25d' ? 10 : pkg.id === 'chiplet_ccd' ? 5 : 0;
+  const stackRisk = vCacheStacks * 4;
+  const techRiskDelta = TECH_TREE.reduce(
+    (sum, t) => (unlocked.has(t.id) ? sum + (t.riskDeltaPct ?? 0) : sum),
+    0,
+  );
+  const tapeOutRiskPct = clamp(Math.round(6 + nodeRisk + sizeRisk + pkgRisk + stackRisk + techRiskDelta * 0.65), 3, 62);
+  let tapeOutRiskNote = 'Low mask risk — clean first-pass silicon expected.';
+  if (has('pwr_errata_ucode')) {
+    tapeOutRiskNote =
+      tapeOutRiskPct >= 28
+        ? 'High complexity, but Microcode Patching rescues errata without mask respins (~6% clock tax).'
+        : 'Microcode rescue active — firmware can absorb rare tape-out bugs with $0 respin fee.';
+  } else if (tapeOutRiskPct >= 34) {
+    tapeOutRiskNote = 'High mask respin hazard! Unlock Wafer Sort or Errata Patching in Power & Validation.';
+  } else if (tapeOutRiskPct >= 18) {
+    tapeOutRiskNote = 'Moderate silicon complexity — consider validation techs before leading-edge tape-outs.';
+  }
+
+  // Clocks respond to process node, area density headroom, power budget, SmartShift, binning & boost curve
   const powerPerCoreRatio = clamp(
-    (sustainedWatts * (1 - design.smartShiftBias / 180)) / Math.max(4, design.cpuCores * 5.2),
+    (sustainedWatts * (1 - design.smartShiftBias / 180)) / Math.max(4, (design.cpuCores + eCores * 0.45) * 5.0),
     0.45,
     1.28,
   );
   const cpuMaxClockGhz = Number(
-    clamp(node.maxClockGhz * (0.72 + 0.28 * Math.sqrt(powerPerCoreRatio)) * smartShiftBonus, 1.6, node.maxClockGhz + 0.25).toFixed(2),
+    clamp(
+      node.maxClockGhz *
+        (0.72 + 0.28 * Math.sqrt(powerPerCoreRatio)) *
+        monoClockBonus *
+        vrmBoostBonus *
+        bin.clockMult *
+        boost.clockMult,
+      1.5,
+      node.maxClockGhz + 0.72,
+    ).toFixed(2),
   );
 
   const igpuPowerShare = clamp(0.45 + design.smartShiftBias / 130, 0.2, 0.85);
   const igpuBudgetW = sustainedWatts * igpuPowerShare;
-  const igpuBaseClockMhz = 950 + (node.densityIndex * 420) + (design.shaderClockBoostPct - 90) * 14;
+  const igpuBaseClockMhz = 950 + node.densityIndex * 420 + (design.shaderClockBoostPct - 90) * 14;
   const igpuClockFactor = clamp(Math.pow(igpuBudgetW / Math.max(6, design.igpuUnits * 1.4), 0.28), 0.48, 1.25);
-  const igpuClockMhz = Math.round(clamp(igpuBaseClockMhz * igpuClockFactor * smartShiftBonus, 600, 3100));
+  const igpuClockMhz = Math.round(
+    clamp(
+      igpuBaseClockMhz * igpuClockFactor * monoClockBonus * vrmBoostBonus * bin.clockMult * boost.clockMult,
+      600,
+      3350,
+    ),
+  );
 
   // Battery life estimate (typical 58Wh ultrabook / 45Wh handheld battery)
   const batteryWh = design.segment === 'handheld_soc' ? 45 : 58;
-  const idlePlatformW = Math.max(2.6, 4.4 * node.leakageFactor + mem.energyPerGbJ * 1.4 - media.officePowerSaveW * 0.6);
-  const mixedOfficeLoadW = idlePlatformW + Math.min(sustainedWatts, design.pl1Watts) * 0.14;
+  const idlePlatformW = Math.max(
+    2.4,
+    (4.3 * node.leakageFactor * leakageTechMult * bin.leakageMult + mem.energyPerGbJ * 1.35 - media.officePowerSaveW * 0.6) *
+      uvPowerMult +
+      interconnectPowerW * 0.25,
+  );
+  const mixedOfficeLoadW = idlePlatformW + Math.min(sustainedWatts, tdpWatts) * 0.13;
   const batteryLifeHours =
     design.segment === 'discrete_gpu'
       ? 0
-      : Number(clamp(batteryWh / Math.max(2.8, mixedOfficeLoadW), 2.1, 18.5).toFixed(1));
+      : Number(clamp((batteryWh / Math.max(2.6, mixedOfficeLoadW)) * dvfsBatteryBonus * (eCores > 0 ? heteroEffBonus : 1), 1.8, 22.0).toFixed(1));
 
-  // AI / Tensor TOPS
+  // AI / Tensor TOPS (boosted by Matrix/Tensor tech & Hybrid Bonding + Tensor cross-link synergy!)
+  const tensorTechMult = has('gpu_matrix_tensor') ? 1.45 : 1.0;
+  const synergyAiMult = hasHybridTensorSynergy ? 1.22 : 1.0;
   const aiTops = Number(
     (
-      design.rtAiBlockLevel * 9.5 * node.densityIndex +
-      design.igpuUnits * 0.45 * (design.rtAiBlockLevel >= 1 ? 1.4 : 0.7) * Math.min(1.4, effectiveBandwidthGbs / 80)
+      (design.rtAiBlockLevel * 9.5 * node.densityIndex * densityTechBonus +
+        design.igpuUnits * 0.45 * (design.rtAiBlockLevel >= 1 ? 1.4 : 0.7) * Math.min(1.4, effectiveBandwidthGbs / 80)) *
+      tensorTechMult *
+      synergyAiMult
     ).toFixed(1),
+  );
+
+  // Rig Viewer Fit & GPU Sag Checks
+  let thinLaptopFitOk = true;
+  let thinLaptopWarning = 'Thermal & power envelope fits cleanly inside a slim 13–14" chassis.';
+  if (design.category === 'dGPU' && tdpWatts > 75) {
+    thinLaptopFitOk = false;
+    thinLaptopWarning = `Discrete card (${tdpWatts}W) physically requires a thick gaming laptop or ATX desktop tower.`;
+  } else if (tdpWatts > 38 || peakTempC > 91) {
+    thinLaptopFitOk = false;
+    thinLaptopWarning = `Overheat alert: ${estimatedPackageWatts}W / ${Math.round(peakTempC)}°C exceeds thin-and-light laptop copper heatpipe limits.`;
+  } else if (tdpWatts > 28) {
+    thinLaptopWarning = `Warm for ultrabook (${tdpWatts}W) — dual-fan chassis strongly advised.`;
+  }
+
+  let gpuSagRisk: DerivedChipSpecs['gpuSagRisk'] = 'none';
+  if (design.category === 'dGPU') {
+    if (tdpWatts >= 240 || dieAreaMm2 >= 300) gpuSagRisk = 'severe';
+    else if (tdpWatts >= 130 || dieAreaMm2 >= 200) gpuSagRisk = 'mild';
+  }
+
+  const estimatedRigCostUsd = Math.round(
+    design.msrpUsd +
+      (design.category === 'dGPU' ? 620 : 350) +
+      design.umaAllocationGb * 12 +
+      (design.coolerTier === 'aio_240' ? 95 : design.coolerTier === 'desktop_tower' ? 45 : 0),
   );
 
   // UMA VRAM allocation warning relative to target segment/open-world need
@@ -266,11 +489,27 @@ export function deriveChipSpecs(design: ChipDesign, mods: MarketModifiers = {}):
 
   return {
     dieAreaMm2,
+    minDieAreaMm2,
     cpuAreaMm2,
     igpuAreaMm2,
     cacheAreaMm2,
     ioAreaMm2,
+    baseL3CacheMb,
+    vCacheMb,
     l3CacheMb,
+    totalCores,
+    totalThreads,
+    crossDieLatencyNs,
+    interconnectBonusLabel,
+    chipletCount,
+    crashRiskPct,
+    tapeOutRiskPct,
+    tapeOutRiskNote,
+    gpuSagRisk,
+    thinLaptopFitOk,
+    thinLaptopWarning,
+    estimatedRigCostUsd,
+    estimatedPackageWatts,
     transistorBillions,
     yieldPct: Number(yieldPct.toFixed(1)),
     diesPerWafer,
@@ -352,10 +591,11 @@ function generateThermalCurve(
   const cooler = COOLER_TIERS[design.coolerTier];
   const points: { second: number; clockPct: number; tempC: number; watts: number }[] = [];
   const timeConst = design.coolerTier === 'aio_240' ? 28 : design.coolerTier === 'desktop_tower' ? 18 : 10;
-  const boostW = Math.min(design.pl2Watts, loadWatts * 1.25);
+  const transientCapW = design.tdpWatts * 1.18;
+  const boostW = Math.min(transientCapW, loadWatts * 1.18);
 
   for (let s = 0; s <= 60; s += 10) {
-    // PL2 short burst tapers into PL1 after ~20s
+    // Brief thermal headroom burst settles into sustained Target TDP after ~20s
     const burstBlend = Math.exp(-s / 18);
     const desiredW = loadWatts + (boostW - loadWatts) * burstBlend;
     const eqTemp = design.ambientTempC + desiredW * cooler.thermalResistance;
@@ -369,7 +609,7 @@ function generateThermalCurve(
       clockPct -= ((desiredW - cooler.maxSustainedWatts) / desiredW) * 28;
     }
     clockPct = clamp(clockPct, 48, 108);
-    const watts = Number(clamp(desiredW * (clockPct / 100), 5, design.pl2Watts).toFixed(1));
+    const watts = Number(clamp(desiredW * (clockPct / 100), 5, transientCapW).toFixed(1));
     points.push({
       second: s,
       clockPct: Math.round(clockPct),
@@ -394,13 +634,38 @@ export function runBenchmarkSuite(
   const driverPerfFactor = 0.72 + driver * 0.28;
   const driverOnePctPenalty = 1 - (1 - driver) * 0.56; // Day-1 drivers hammer 1% lows!
 
-  // Floorplan synergy bonuses
+  // Floorplan synergy & R&D microarchitecture multipliers
+  const unlocked = new Set(mods.unlockedTechIds ?? []);
+  const cpuFrontendMult = unlocked.has('cpu_frontend_bp') ? 1.1 : 1.0;
+  const cpuOooMult = unlocked.has('cpu_ooo_sched') ? 1.14 : 1.0;
+  const gpuShaderMult = unlocked.has('gpu_shader_warp') ? 1.12 : 1.0;
+  const gpuRtMult = unlocked.has('gpu_rt_bvh') ? 1.24 : 1.0;
+  const hybridTensorSynergyMult =
+    unlocked.has('pkg_hybrid_3d') && unlocked.has('gpu_matrix_tensor') ? 1.1 : 1.0;
+
   const floor = normalizeFloorplan(design.floorplan);
   const cpuDieFactor = clamp(0.6 + floor.cpuPct / 45, 0.5, 1.65);
   const igpuDieFactor = clamp(0.45 + floor.igpuPct / 38, 0.4, 2.05);
-  const cpuThreads = design.cpuCores * (design.smtEnabled ? 1.24 : 1.0);
-  const cpuPower = cpuThreads * specs.cpuMaxClockGhz * cpuDieFactor * Math.sqrt(node.densityIndex);
-  const gpuRaw = design.igpuUnits * (specs.igpuClockMhz / 1000) * igpuDieFactor * Math.pow(node.densityIndex, 0.32);
+  const eCores = design.eCores ?? 0;
+  const vCacheStacks = design.vCacheStacks ?? 0;
+  const cpuThreads = design.cpuCores * (design.smtEnabled ? 1.24 : 1.0) + eCores * 0.62;
+  const latencyTax = 1 - Math.min(0.14, specs.crossDieLatencyNs * 0.0045);
+  const vCacheGamingBoost = 1 + vCacheStacks * (unlocked.has('pkg_hybrid_3d') ? 0.165 : 0.14);
+  const cpuPower =
+    cpuThreads *
+    specs.cpuMaxClockGhz *
+    cpuDieFactor *
+    Math.sqrt(node.densityIndex) *
+    latencyTax *
+    cpuFrontendMult *
+    cpuOooMult;
+  const gpuRaw =
+    design.igpuUnits *
+    (specs.igpuClockMhz / 1000) *
+    igpuDieFactor *
+    Math.pow(node.densityIndex, 0.32) *
+    gpuShaderMult *
+    hybridTensorSynergyMult;
 
   // Upscaler eases bandwidth pressure slightly
   const effBwOpenWorld = specs.effectiveBandwidthGbs * (1 + upscaler.bandwidthReliefPct / 100);
@@ -409,7 +674,7 @@ export function runBenchmarkSuite(
   // 1. OFFICE / WEB / VIDEO PLAYBACK
   // ------------------------------------------------------------------
   const officeDecodeBonus = media.av1Decode ? 1.22 : media.id === 'modern_hevc' ? 1.1 : 0.88;
-  const officeRaw = (cpuPower * 3.1 + specs.l3CacheMb * 0.45) * officeDecodeBonus * (design.category === 'dGPU' ? 0.65 : 1);
+  const officeRaw = (cpuPower * 3.1 + specs.l3CacheMb * 0.32) * officeDecodeBonus * (design.category === 'dGPU' ? 0.65 : 1);
   const officeScore = Math.round(clamp(officeRaw * 1.45, 18, 100));
   const officeWatts = Number(clamp(specs.sustainedWatts * 0.22 + (media.av1Decode ? -1.4 : 1.6), 3.5, 28).toFixed(1));
   const officeBottlenecks = buildBottlenecks({
@@ -421,11 +686,11 @@ export function runBenchmarkSuite(
     },
     cpu_bound: {
       weight: Math.max(8, 55 - cpuPower * 1.2),
-      explanation: 'Single-thread responsiveness and core count govern snappy multitasking.',
+      explanation: 'Single-thread responsiveness and hybrid P+E core count govern snappy multitasking.',
     },
     power_limit: {
-      weight: design.pl1Watts < 15 ? 24 : 8,
-      explanation: 'Low PL1 ceiling trades burst speed for longer idle battery runtime.',
+      weight: design.tdpWatts < 15 ? 24 : 8,
+      explanation: 'Low Target TDP ceiling trades burst speed for longer idle battery runtime.',
     },
   });
   const officeResult: WorkloadResult = {
@@ -461,14 +726,17 @@ export function runBenchmarkSuite(
   // ------------------------------------------------------------------
   const espBwDemand = gpuRaw * 2.15;
   const espBwRatio = clamp(specs.effectiveBandwidthGbs / Math.max(12, espBwDemand), 0.36, 1.35);
-  const espCpuLimit = cpuPower * 7.8 + specs.l3CacheMb * 0.72;
-  const espGpuLimit = gpuRaw * 4.9 * Math.pow(Math.min(1.05, espBwRatio), 0.72);
+  const espCpuLimit = (cpuPower * 7.8 + specs.l3CacheMb * 0.72) * vCacheGamingBoost;
+  const espGpuLimit = gpuRaw * 4.9 * Math.pow(Math.min(1.05, espBwRatio), 0.72) * (1 + vCacheStacks * 0.08);
   const espThrottleMult = 1 - specs.throttlePct / 145;
   const espBaseFps = Math.min(espCpuLimit, espGpuLimit * 1.12) * driverPerfFactor * espThrottleMult;
-  const espAvgFps = Math.round(clamp(espBaseFps, 12, 320));
+  const espAvgFps = Math.round(clamp(espBaseFps, 12, 360));
   const espOnePct = Math.round(
     clamp(
-      espAvgFps * (0.64 + Math.min(0.18, specs.l3CacheMb / 180)) * driverOnePctPenalty * (design.channelMode === 'single' ? 0.8 : 1),
+      espAvgFps *
+        (0.64 + Math.min(0.22, specs.l3CacheMb / 210)) *
+        driverOnePctPenalty *
+        (design.channelMode === 'single' ? 0.8 : 1),
       7,
       espAvgFps,
     ),
@@ -545,6 +813,7 @@ export function runBenchmarkSuite(
   const owGpuCore = gpuRaw * 2.95 * Math.pow(Math.min(1.02, owBwRatio), 0.85) * singleChPenalty;
   const owAvgRaw =
     owGpuCore *
+    gpuRtMult *
     upscaler.fpsBoostOpenWorld *
     owUmaPenalty *
     driverPerfFactor *
@@ -583,8 +852,8 @@ export function runBenchmarkSuite(
       explanation: 'Early drivers trigger shader compilation stutters when entering new biomes.',
     },
     power_limit: {
-      weight: design.pl1Watts < 22 && design.segment !== 'budget_office' ? 28 : 10,
-      explanation: 'Tight TDP forces conservative shader voltages.',
+      weight: design.tdpWatts < 22 && design.segment !== 'budget_office' ? 28 : 10,
+      explanation: 'Tight Target TDP forces conservative shader voltages.',
     },
     gpu_bound: {
       weight: owBwRatio > 0.9 && owUmaOverflowGb === 0 ? 45 : 14,
@@ -635,7 +904,7 @@ export function runBenchmarkSuite(
       explanation: 'Local LLM and diffusion models are heavily constrained by RAM transfer speed.',
     },
     power_limit: {
-      weight: design.pl1Watts < 30 ? 32 : 12,
+      weight: design.tdpWatts < 30 ? 32 : 12,
       explanation: 'Sustained wattage bounds peak tensor matrix throughput.',
     },
     gpu_bound: {
@@ -704,14 +973,60 @@ export function runBenchmarkSuite(
   }
   if (specs.grossMarginUsd < 0) rawRating -= 8;
 
-  // Marketing lie detection
+  // Marketing lie & Budget Rebrand Trap detection
   let honestyPenalty = 0;
   if (design.marketingClaim === 'overhyped_8k' && openWorldResult.avgFps < 55) {
     honestyPenalty = 24;
   } else if (design.marketingClaim === 'optimistic' && openWorldResult.avgFps < 32 && design.segment !== 'budget_office') {
     honestyPenalty = 9;
   }
-  const overallRating = Math.round(clamp(rawRating - honestyPenalty * 0.65, 8, 99));
+  if (design.isBudgetRebrand) {
+    honestyPenalty += 18;
+  }
+  if (specs.crashRiskPct >= 18) {
+    rawRating -= Math.round((specs.crashRiskPct - 15) * 0.45);
+  }
+
+  // Obsolescence & Software Target checks based on current era year
+  const obsolescenceNotes: string[] = [];
+  let rawObsPenalty = 0;
+  if (eraYear >= 2020) {
+    if (!unlocked.has('cpu_frontend_bp')) {
+      rawObsPenalty += 4;
+      obsolescenceNotes.push('Legacy branch predictor trails 2020+ OS & browser responsiveness.');
+    }
+    if (!unlocked.has('gpu_async_cmd')) {
+      rawObsPenalty += 5;
+      obsolescenceNotes.push('Missing Async Compute increases DX12/Vulkan shader compile stutter.');
+    }
+  }
+  if (eraYear >= 2022) {
+    if (!unlocked.has('cpu_hetero_pe') && (design.segment === 'thin_light' || design.segment === 'handheld_soc' || design.segment === 'budget_office')) {
+      rawObsPenalty += 4;
+      obsolescenceNotes.push('Missing P+E Heterogeneous Scheduling holds back modern laptop battery efficiency.');
+    }
+    if (!unlocked.has('gpu_rt_bvh') && (design.segment === 'discrete_gpu' || design.segment === 'desktop_apu' || design.segment === 'workstation')) {
+      rawObsPenalty += 5;
+      obsolescenceNotes.push('Missing hardware BVH ray-tracing units penalizes modern 3D rendering.');
+    }
+  }
+  if (eraYear >= 2024) {
+    if (!unlocked.has('gpu_matrix_tensor')) {
+      rawObsPenalty += 6;
+      obsolescenceNotes.push('No Matrix/Tensor engines — fails 2024+ neural upscaling & local AI expectations.');
+    }
+    if (!unlocked.has('mem_pcie_cxl') && (design.segment === 'workstation' || design.segment === 'discrete_gpu')) {
+      rawObsPenalty += 4;
+      obsolescenceNotes.push('Legacy host interconnect bottlenecks workstation & AI accelerators.');
+    }
+    if (design.processNodeId === '28nm' || design.processNodeId === '14nm') {
+      rawObsPenalty += 8;
+      obsolescenceNotes.push(`Legacy ${node.label} suffers severe efficiency obsolescence in ${eraYear}.`);
+    }
+  }
+  const obsolescencePenalty = clamp(rawObsPenalty, 0, 28);
+
+  const overallRating = Math.round(clamp(rawRating - honestyPenalty * 0.65 - obsolescencePenalty * 0.72, 8, 99));
 
   const reviewerGrade: BenchmarkSuiteResult['reviewerGrade'] =
     overallRating >= 88 ? 'S' : overallRating >= 78 ? 'A' : overallRating >= 66 ? 'B' : overallRating >= 52 ? 'C' : overallRating >= 38 ? 'D' : 'F';
@@ -720,10 +1035,18 @@ export function runBenchmarkSuite(
   let reviewerQuote = 'Respectable balance between die cost, thermals, and real-world frame times.';
   let forumMeme = `"${design.name} is honestly fine if you don't pay scalp pricing."`;
 
-  if (honestyPenalty >= 20) {
+  if (design.isBudgetRebrand) {
+    reviewerHeadline = `Teardown Catches ${design.name} Recycling Old Silicon`;
+    reviewerQuote = `Marketing slapped a new badge on an older die. Enthusiasts immediately spotted the rebrand in die-shot teardowns.`;
+    forumMeme = `"New box, same silicon, bold strategy."`;
+  } else if (honestyPenalty >= 20) {
     reviewerHeadline = `Reviewers Roast ${design.name}'s "8K Ready" Claim`;
     reviewerQuote = `Slide decks promised 8K gaming, yet it averages ${owAvgFps} FPS at 1080p open-world. Trust takes a serious hit.`;
     forumMeme = `"8K at 4 frames per minute — basically a high-res PowerPoint GPU."`;
+  } else if (specs.crashRiskPct >= 20) {
+    reviewerHeadline = `${design.name} Fails Stability Torture Tests (${specs.crashRiskPct}% Crash Risk)`;
+    reviewerQuote = `Aggressive voltage/boost curve causes WHEA errors under sustained load. Back off the undervolt or raise binning.`;
+    forumMeme = `"Unstable at stock settings? Bold overclocking from the factory."`;
   } else if (design.category !== 'dGPU' && design.channelMode === 'single') {
     reviewerHeadline = `${design.name} Choked by Single-Channel RAM`;
     reviewerQuote = `Silicon looks capable on paper, but a 64-bit single-channel bus leaves nearly half the iGPU idle (${owAvgFps} FPS).`;
@@ -734,7 +1057,7 @@ export function runBenchmarkSuite(
     forumMeme = `"When the game asks for 4GB VRAM and your APU nervously hides behind ${design.umaAllocationGb}GB."`;
   } else if (specs.throttlePct >= 22) {
     reviewerHeadline = `${design.name} Runs Hot & Loud Under ${COOLER_TIERS[design.coolerTier].label}`;
-    reviewerQuote = `Peak ${specs.peakTempC}°C forces ${specs.throttlePct}% thermal throttling. Pair a better cooler or trim PL1.`;
+    reviewerQuote = `Peak ${specs.peakTempC}°C forces ${specs.throttlePct}% thermal throttling. Pair a better cooler or trim Target TDP.`;
     forumMeme = `"Cooler screams like a miniature jet engine trying to hold boost clocks."`;
   } else if (driver < 0.55) {
     reviewerHeadline = `${design.name} Has Great Hardware, Rough Day-1 Drivers`;
@@ -759,6 +1082,8 @@ export function runBenchmarkSuite(
     reviewerHeadline,
     reviewerQuote,
     honestyPenalty,
+    obsolescencePenalty,
+    obsolescenceNotes,
     forumMeme,
   };
 }
@@ -781,10 +1106,10 @@ export function evaluateContract(
   }
   if (r.maxTdpWatts !== undefined) {
     checks.push({
-      label: 'Package TDP (PL1)',
+      label: 'Target TDP',
       required: `≤ ${r.maxTdpWatts}W`,
-      actual: `${design.pl1Watts}W`,
-      ok: design.pl1Watts <= r.maxTdpWatts,
+      actual: `${design.tdpWatts}W`,
+      ok: design.tdpWatts <= r.maxTdpWatts,
     });
   }
   if (r.minBatteryHours !== undefined) {
@@ -860,8 +1185,14 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
     waferPriceMultiplier: 1.0,
     unlockedTechIds: [],
   };
-  const launchedSkus: LaunchedSku[] = INITIAL_DESIGNS.slice(0, 2).map((design, idx) => {
+  const starterIds = ['sku_starter_apu', 'sku_starter_thin', 'sku_starter_dgpu'];
+  const starterDesigns = starterIds
+    .map((id) => INITIAL_DESIGNS.find((d) => d.id === id))
+    .filter((d): d is ChipDesign => Boolean(d));
+
+  const launchedSkus: LaunchedSku[] = starterDesigns.map((design, idx) => {
     const bench = runBenchmarkSuite(design, 2018, mods);
+    const units = idx === 0 ? 420 : idx === 1 ? 280 : 190;
     return {
       skuId: design.id,
       design: { ...design },
@@ -869,16 +1200,18 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
       launchedQuarter: 1,
       driverPatchesReleased: idx === 0 ? 1 : 0,
       shaderCacheOptimized: false,
-      unitsSoldTotal: idx === 0 ? 420 : 280,
-      lastQuarterUnits: idx === 0 ? 420 : 280,
-      lastQuarterRevenueM: Number((((idx === 0 ? 420 : 280) * design.msrpUsd) / 1000).toFixed(1)),
-      lastQuarterProfitM: Number((((idx === 0 ? 420 : 280) * Math.max(8, bench.specs.grossMarginUsd)) / 1000).toFixed(1)),
+      unitsSoldTotal: units,
+      lastQuarterUnits: units,
+      lastQuarterRevenueM: Number(((units * design.msrpUsd) / 1000).toFixed(1)),
+      lastQuarterProfitM: Number(((units * Math.max(8, bench.specs.grossMarginUsd)) / 1000).toFixed(1)),
       reviewScore: bench.overallRating,
       reviewHeadline: bench.reviewerHeadline,
       active: true,
       contractIdsWon: [],
     };
   });
+
+  const starterApu = INITIAL_DESIGNS.find((d) => d.id === 'sku_starter_apu') ?? INITIAL_DESIGNS[0];
 
   const starterPost: CommunityPost = {
     id: 'post_boot',
@@ -905,8 +1238,15 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
     demandBoostSegment: null,
     demandBoostQuarters: 0,
     unlockedTechIds: [],
-    activeDraft: { ...INITIAL_DESIGNS[0], id: 'draft_new', name: 'Kestrel 560G' },
+    activeDraft: {
+      ...starterApu,
+      id: 'draft_new',
+      name: 'Kestrel 560G',
+      seriesName: 'Kestrel',
+      skuNumber: '560G',
+    },
     launchedSkus,
+    prebuiltSystems: [],
     contracts: INITIAL_CONTRACTS.map((c) => ({ ...c })),
     rivals: INITIAL_RIVALS.map((r) => ({ ...r })),
     newsFeed: [
@@ -925,30 +1265,193 @@ export function createInitialSaveState(options: { sandboxMode?: boolean } = {}):
         label: '2018 Q1',
         revenueM: Number(launchedSkus.reduce((s, k) => s + k.lastQuarterRevenueM, 0).toFixed(1)),
         profitM: Number(launchedSkus.reduce((s, k) => s + k.lastQuarterProfitM, 0).toFixed(1)),
-        cashM: 145,
+        cashM: isSandbox ? SANDBOX_CASH_M : 145,
       },
     ],
     endOutcome: null,
   };
 }
 
-export function launchSku(state: SaveState, designInput: ChipDesign): SaveState {
+export function rollWaferBatch(design: ChipDesign): ChipDesign {
+  const r = Math.random();
+  let binningTier: BinningTier = 'mainstream';
+  if (r < 0.28) binningTier = 'budget';
+  else if (r > 0.8) binningTier = 'golden';
+  return {
+    ...design,
+    binningTier,
+    waferLotId: Math.floor(100 + Math.random() * 899),
+  };
+}
+
+export interface BundlePreviewInput {
+  formFactor: SystemBundleForm;
+  cpuSkuId: string;
+  gpuSkuId?: string;
+  ramGb: number;
+  msrpUsd: number;
+}
+
+export function previewSystemBundle(state: SaveState, input: BundlePreviewInput) {
+  const form = SYSTEM_FORMS[input.formFactor];
+  const cpuSku = state.launchedSkus.find((s) => s.skuId === input.cpuSkuId);
+  const gpuSku = input.gpuSkuId ? state.launchedSkus.find((s) => s.skuId === input.gpuSkuId) : undefined;
   const mods: MarketModifiers = {
     dramPriceMultiplier: state.dramPriceMultiplier,
     waferPriceMultiplier: state.waferPriceMultiplier,
     unlockedTechIds: state.unlockedTechIds,
   };
-  const unlockedDay1Bonus = state.unlockedTechIds.includes('driver_day1') ? 0.2 : 0;
+  if (!cpuSku) {
+    return null;
+  }
+  const cpuBench = runBenchmarkSuite(cpuSku.design, state.year, mods);
+  const gpuBench = gpuSku ? runBenchmarkSuite(gpuSku.design, state.year, mods) : null;
+  const ramCostUsd = Math.round(input.ramGb * 2.8 * state.dramPriceMultiplier);
+  const bomCostUsd = Math.round(
+    form.baseChassisUsd + cpuBench.specs.bomCostUsd + (gpuBench ? gpuBench.specs.bomCostUsd : 0) + ramCostUsd,
+  );
+  const totalWatts = Math.round(
+    cpuBench.specs.estimatedPackageWatts + (gpuBench ? gpuBench.specs.estimatedPackageWatts : 0) + 14,
+  );
+  const estOpenWorldFps = Math.round(
+    gpuBench
+      ? gpuBench.workloads.open_world.avgFps * (0.78 + Math.min(0.28, cpuBench.workloads.esports.avgFps / 420))
+      : cpuBench.workloads.open_world.avgFps,
+  );
+  const estBatteryHours =
+    form.batteryWh === 0
+      ? 0
+      : Number(
+          clamp(
+            form.batteryWh / Math.max(4.5, (totalWatts * 0.14) + (gpuBench ? 4.2 : 1.5)),
+            2.2,
+            18,
+          ).toFixed(1),
+        );
+  const thermalWarning =
+    totalWatts > form.maxWatts
+      ? `Total draw (${totalWatts}W) exceeds ${form.label} cooling/PSU limit (${form.maxWatts}W).`
+      : null;
+  const marginUsd = input.msrpUsd - bomCostUsd;
+  return {
+    form,
+    cpuSku,
+    gpuSku,
+    bomCostUsd,
+    marginUsd,
+    totalWatts,
+    estOpenWorldFps,
+    estBatteryHours,
+    thermalWarning,
+  };
+}
+
+export function launchPrebuiltSystem(
+  state: SaveState,
+  input: BundlePreviewInput & { name: string },
+): SaveState {
+  const preview = previewSystemBundle(state, input);
+  if (!preview) return state;
+  const toolingCostM = 8;
+  if (!state.sandboxMode && state.cashM < toolingCostM - 30) return state;
+
+  const newSystem: PrebuiltSystem = {
+    id: `sys_${state.year}_${state.quarter}_${Math.floor(Math.random() * 9999)}`,
+    name: input.name.trim() || `${preview.cpuSku.design.name} ${preview.form.label}`,
+    formFactor: input.formFactor,
+    cpuSkuId: preview.cpuSku.skuId,
+    gpuSkuId: preview.gpuSku?.skuId,
+    ramGb: input.ramGb,
+    msrpUsd: input.msrpUsd,
+    bomCostUsd: preview.bomCostUsd,
+    totalWatts: preview.totalWatts,
+    estOpenWorldFps: preview.estOpenWorldFps,
+    estBatteryHours: preview.estBatteryHours,
+    unitsSoldTotal: 0,
+    lastQuarterUnits: 0,
+    lastQuarterProfitM: 0,
+    launchedYear: state.year,
+    launchedQuarter: state.quarter,
+    active: true,
+  };
+
+  return {
+    ...state,
+    cashM: state.sandboxMode ? SANDBOX_CASH_M : Number((state.cashM - toolingCostM).toFixed(1)),
+    prebuiltSystems: [newSystem, ...(state.prebuiltSystems ?? [])],
+    communityFeed: [
+      {
+        id: `post_sys_${Date.now()}`,
+        source: 'TechPress' as const,
+        author: 'OEM System Lab',
+        headline: `Launched Prebuilt System: ${newSystem.name}`,
+        body: `Combines ${preview.cpuSku.design.name}${preview.gpuSku ? ` + ${preview.gpuSku.design.name}` : ''} at $${newSystem.msrpUsd} (${newSystem.estOpenWorldFps} FPS est.).`,
+        sentiment: preview.thermalWarning || preview.marginUsd < 0 ? ('mixed' as const) : ('positive' as const),
+        year: state.year,
+        quarter: state.quarter,
+      },
+      ...state.communityFeed,
+    ].slice(0, 14),
+  };
+}
+
+export function togglePrebuiltActive(state: SaveState, systemId: string): SaveState {
+  return {
+    ...state,
+    prebuiltSystems: (state.prebuiltSystems ?? []).map((s) =>
+      s.id === systemId ? { ...s, active: !s.active } : s,
+    ),
+  };
+}
+
+export function launchSku(
+  state: SaveState,
+  designInput: ChipDesign,
+  opts?: { tapeOutRoll?: number },
+): SaveState {
+  const mods: MarketModifiers = {
+    dramPriceMultiplier: state.dramPriceMultiplier,
+    waferPriceMultiplier: state.waferPriceMultiplier,
+    unlockedTechIds: state.unlockedTechIds,
+  };
+  const unlockedDay1Bonus = state.unlockedTechIds.includes('gpu_async_cmd') ? 0.18 : 0;
   const design: ChipDesign = {
     ...designInput,
     id: `sku_${state.year}_${state.quarter}_${Math.floor(Math.random() * 9999)}`,
     driverMaturity: clamp(designInput.driverMaturity + unlockedDay1Bonus, 0.35, 0.98),
   };
 
-  // Tape-out / masking fee proportional to die area & node
+  // Tape-out / masking fee proportional to die area & node (Budget Rebrand slashes 60% cost!)
   const node = getProcessNode(design.processNodeId);
-  const tapeOutCostM = Number(clamp((design.targetDieAreaMm2 / 140) * (10 + (28 - node.nm) * 0.55), 8, 42).toFixed(1));
+  const rawTapeOutM = clamp((design.targetDieAreaMm2 / 140) * (10 + (28 - node.nm) * 0.55), 8, 42);
+  const tapeOutCostM = Number((design.isBudgetRebrand ? rawTapeOutM * 0.4 : rawTapeOutM).toFixed(1));
   const bench = runBenchmarkSuite(design, state.year, mods);
+
+  // Tape-out validation roll: errata patching rescues silicon flaws without a costly mask respin
+  const roll = opts?.tapeOutRoll ?? Math.random() * 100;
+  let tapeOutStatus: LaunchedSku['tapeOutStatus'] = 'clean';
+  let respinCostM = 0;
+  let errataNote: string | undefined;
+  let finalReviewScore = bench.overallRating;
+  let finalHeadline = bench.reviewerHeadline;
+
+  if (roll < bench.specs.tapeOutRiskPct) {
+    if (state.unlockedTechIds.includes('pwr_errata_ucode')) {
+      tapeOutStatus = 'errata_patched';
+      respinCostM = 0;
+      errataNote = 'Errata rescued via microcode patch (~6% clock/score compromise, $0 respin fee).';
+      finalReviewScore = clamp(Math.round(bench.overallRating * 0.94), 8, 99);
+      finalHeadline = `${design.name} Ships With Microcode Errata Fix`;
+    } else {
+      tapeOutStatus = 'respin_delayed';
+      respinCostM = Number((tapeOutCostM * 0.65).toFixed(1));
+      errataNote = state.sandboxMode
+        ? 'Silicon bug required a mask respin (waived in Sandbox Mode).'
+        : `Silicon bug forced a mask respin (+$${respinCostM}M rework fee).`;
+      finalReviewScore = clamp(bench.overallRating - 4, 8, 99);
+      finalHeadline = `${design.name} Hit by Tape-Out Respin (+$${respinCostM}M)`;
+    }
+  }
 
   const newSku: LaunchedSku = {
     skuId: design.id,
@@ -961,18 +1464,23 @@ export function launchSku(state: SaveState, designInput: ChipDesign): SaveState 
     lastQuarterUnits: 0,
     lastQuarterRevenueM: 0,
     lastQuarterProfitM: 0,
-    reviewScore: bench.overallRating,
-    reviewHeadline: bench.reviewerHeadline,
+    reviewScore: finalReviewScore,
+    reviewHeadline: finalHeadline,
     active: true,
     contractIdsWon: [],
+    tapeOutStatus,
+    respinCostM,
+    errataNote,
   };
 
   const repDelta =
     bench.honestyPenalty > 0
       ? -Math.round(bench.honestyPenalty * 0.45)
-      : bench.overallRating >= 80
+      : tapeOutStatus === 'respin_delayed'
+      ? -3
+      : finalReviewScore >= 80
       ? 6
-      : bench.overallRating >= 65
+      : finalReviewScore >= 65
       ? 3
       : -2;
 
@@ -980,16 +1488,22 @@ export function launchSku(state: SaveState, designInput: ChipDesign): SaveState 
     id: `post_${Date.now()}_${Math.random()}`,
     source: 'TechPress',
     author: bench.honestyPenalty > 0 ? 'FrameTime Watch' : 'SiliconBench Weekly',
-    headline: bench.reviewerHeadline,
-    body: `${bench.reviewerQuote} Forum thread: ${bench.forumMeme}`,
-    sentiment: bench.overallRating >= 74 && bench.honestyPenalty === 0 ? 'positive' : bench.overallRating < 50 || bench.honestyPenalty > 15 ? 'negative' : 'mixed',
+    headline: finalHeadline,
+    body: `${errataNote ? `${errataNote} ` : ''}${bench.reviewerQuote} Forum thread: ${bench.forumMeme}`,
+    sentiment:
+      tapeOutStatus === 'respin_delayed' || finalReviewScore < 50 || bench.honestyPenalty > 15
+        ? 'negative'
+        : finalReviewScore >= 74 && bench.honestyPenalty === 0
+        ? 'positive'
+        : 'mixed',
     year: state.year,
     quarter: state.quarter,
   };
 
+  const totalLaunchCostM = tapeOutCostM + respinCostM;
   return {
     ...state,
-    cashM: state.sandboxMode ? SANDBOX_CASH_M : Number((state.cashM - tapeOutCostM).toFixed(1)),
+    cashM: state.sandboxMode ? SANDBOX_CASH_M : Number((state.cashM - totalLaunchCostM).toFixed(1)),
     reputation: clamp(state.reputation + repDelta, 5, 100),
     launchedSkus: [newSku, ...state.launchedSkus],
     communityFeed: [newPost, ...state.communityFeed].slice(0, 14),
@@ -1062,7 +1576,8 @@ export function unlockTechNode(state: SaveState, techId: string): SaveState {
   if (state.unlockedTechIds.includes(techId)) return state;
   const node = TECH_TREE.find((t) => t.id === techId);
   if (!node) return state;
-  if (node.requires && !state.unlockedTechIds.includes(node.requires)) return state;
+  const prereqs = node.requiresAll ?? [];
+  if (prereqs.some((id) => !state.unlockedTechIds.includes(id))) return state;
   if (!state.sandboxMode && (state.rdPoints < node.rdCost || state.cashM < node.cashCostM)) return state;
 
   return {
@@ -1278,6 +1793,29 @@ export function advanceQuarter(state: SaveState): SaveState {
     };
   });
 
+  // Prebuilt & OEM System Bundle quarterly revenue
+  const updatedPrebuilts = (state.prebuiltSystems ?? []).map((sys) => {
+    if (!sys.active) return { ...sys, lastQuarterUnits: 0, lastQuarterProfitM: 0 };
+    const form = SYSTEM_FORMS[sys.formFactor];
+    const ageQ = (nextYear - sys.launchedYear) * 4 + (nextQuarter - sys.launchedQuarter);
+    const decay = clamp(1 - ageQ * 0.07, 0.3, 1.0);
+    const thermalMult = sys.totalWatts > form.maxWatts ? 0.58 : 1.0;
+    const valueScore = clamp((sys.bomCostUsd * 1.42) / Math.max(250, sys.msrpUsd), 0.4, 1.35);
+    const perfScore = clamp(sys.estOpenWorldFps / Math.max(25, nextEra.baselineOpenWorldFps), 0.5, 1.5);
+    const unitsK = Math.max(8, Math.round(42 * valueScore * perfScore * thermalMult * decay * nextEra.demandMultiplier));
+    const unitMargin = Math.max(-45, sys.msrpUsd - sys.bomCostUsd);
+    const revM = Number(((unitsK * sys.msrpUsd) / 1000).toFixed(1));
+    const profM = Number(((unitsK * unitMargin) / 1000).toFixed(1));
+    quarterRevenueM += revM;
+    quarterProfitM += profM;
+    return {
+      ...sys,
+      unitsSoldTotal: sys.unitsSoldTotal + unitsK,
+      lastQuarterUnits: unitsK,
+      lastQuarterProfitM: profM,
+    };
+  });
+
   // Operating overhead scales modestly with company maturity
   const overheadM = Number((12 + updatedSkus.filter((s) => s.active).length * 3.5 + (nextYear - 2018) * 2).toFixed(1));
   const netCashDeltaM = Number((quarterProfitM - overheadM).toFixed(1));
@@ -1383,6 +1921,7 @@ export function advanceQuarter(state: SaveState): SaveState {
     demandBoostSegment: nextBoostSeg,
     demandBoostQuarters: nextBoostQ,
     launchedSkus: updatedSkus,
+    prebuiltSystems: updatedPrebuilts,
     contracts: nextContracts,
     rivals: nextRivals,
     newsFeed: nextNewsFeed.slice(0, 12),
